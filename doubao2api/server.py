@@ -743,7 +743,13 @@ def _human_duration(seconds: int) -> str:
 
 def _looks_like_prose(text: str) -> bool:
     """识别误混进工具状态的中文正文长句。"""
-    if len(text) <= 20 or "·" in text or "[类型" in text or "/" in text:
+    if (
+        len(text) <= 20
+        or "·" in text
+        or "[类型" in text
+        or "/" in text
+        or text.startswith(("[类型10019]", "[类型10024]"))
+    ):
         return False
     punctuation = sum(text.count(ch) for ch in "，。；：、！？")
     return punctuation >= 2

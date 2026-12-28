@@ -780,6 +780,9 @@ class UpstreamClient:
         if shape and shape not in state.seen_shapes and len(state.seen_shapes) < 40:
             state.seen_shapes.add(shape)
             log.info("上游帧形态 %s", shape)
+            # 每种 STREAM_CHUNK 形态落一帧样本，便于按真实字段精确补解析
+            if event_name == "STREAM_CHUNK" and data.get("patch_op"):
+                _capture_unknown(event_name, raw)
 
         async def _emit_status(status_text: str) -> AsyncIterator["StreamEvent"]:
             if status_text and status_text not in state.emitted_statuses:
@@ -983,6 +986,10 @@ _STATUS_KEYS = (
     "subtitle", "label", "progress", "description", "desc",
 )
 _STATUS_MAX_CHARS = 200
+# 工具执行块（10019）与工具调用块（10024）：允许从 content/text 取工具状态，
+# 但正文块 10000/思考块 10040 以及 patch_object=111 的正文分片绝不纳入。
+_TOOL_BLOCK_TYPES = {10019, 10024}
+_BODY_KEYS = ("content", "text", "brief", "message", "output", "result")
 _KNOWN_EVENTS = {
     "SSE_HEARTBEAT", "STREAM_TIMEOUT_CONTROL", "SSE_ACK", "FULL_MSG_NOTIFY",
     "STREAM_MSG_NOTIFY", "CHUNK_DELTA", "STREAM_CHUNK", "SSE_REPLY_END",
@@ -1035,8 +1042,10 @@ def _frame_shape(event_name: str, data: Dict[str, Any]) -> str:
     return " ".join(parts)
 
 
-def _collect_status_strings(value: Any, depth: int = 0) -> List[str]:
-    """只从明确的工具语义字段提取状态文案，绝不扫描正文容器字段。"""
+def _collect_status_strings(
+    value: Any, depth: int = 0, allow_body: bool = False
+) -> List[str]:
+    """提取工具状态；仅在工具块内允许读 content/text 字段，正文容器一律排除。"""
     out: List[str] = []
     if depth > 5 or value is None:
         return out
@@ -1056,19 +1065,20 @@ def _collect_status_strings(value: Any, depth: int = 0) -> List[str]:
         return out
     if isinstance(value, list):
         for item in value[:12]:
-            out.extend(_collect_status_strings(item, depth + 1))
+            out.extend(_collect_status_strings(item, depth + 1, allow_body))
         return out
     if isinstance(value, dict):
-        for key in _STATUS_KEYS:
+        keys = _STATUS_KEYS + (_BODY_KEYS if allow_body else ())
+        for key in keys:
             item = value.get(key)
             if isinstance(item, str):
-                out.extend(_collect_status_strings(item, depth + 1))
+                out.extend(_collect_status_strings(item, depth + 1, allow_body))
         # 只递归嵌套结构，不把其他键下的裸字符串当状态
         for key, item in value.items():
             if key in _STATUS_KEYS or key in _META_KEYS or key.startswith(("icon", "url", "image")):
                 continue
             if isinstance(item, (dict, list)):
-                out.extend(_collect_status_strings(item, depth + 1))
+                out.extend(_collect_status_strings(item, depth + 1, allow_body))
     return list(dict.fromkeys(out))
 
 
@@ -1083,7 +1093,7 @@ def _status_from_blocks(blocks: Any) -> List[str]:
         block_type = block.get("block_type")
         if block_type in (10000, 10040):
             continue
-        pieces = _collect_status_strings(block)
+        pieces = _collect_status_strings(block, allow_body=block_type in _TOOL_BLOCK_TYPES)
         if pieces:
             out.append(f"[类型{block_type}] " + " · ".join(pieces[:3]))
     return out
