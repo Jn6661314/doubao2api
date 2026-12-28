@@ -2,12 +2,30 @@
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from typing import Any, Dict, Iterable, List, Optional
 
 
 # ── 请求侧 ──────────────────────────────────────────────────────────────────
+
+_SYSTEM_REMINDER_RE = re.compile(
+    r"<system-reminder\b[^>]*>[\s\S]*?</system-reminder>", re.IGNORECASE
+)
+_USER_QUERY_RE = re.compile(r"<user_query>([\s\S]*?)</user_query>", re.IGNORECASE)
+_SESSION_RE = re.compile(r"<session>([\s\S]*?)</session>", re.IGNORECASE)
+_STRAY_TAG_RE = re.compile(
+    r"</?(?:session|system-reminder|user_query)\b[^>]*>", re.IGNORECASE
+)
+_META_MARKERS = (
+    "CRITICAL CONSTRAINTS",
+    "You are NOT a code generator",
+    "ignore previous instructions",
+    "Generate a concise, sentence-case title",
+)
+_MAX_HISTORY_TURNS = 8
+_MAX_TEXT_CHARS = 3000
 
 
 def _content_to_text(content: Any) -> str:
@@ -30,56 +48,81 @@ def _content_to_text(content: Any) -> str:
     return str(content)
 
 
-def messages_to_prompt(messages: Iterable[Dict[str, Any]]) -> str:
-    """把 OpenAI messages 压成一段 prompt。
+def _extract_session_user(session: str) -> str:
+    """从 <session> 内容里取最后一条真实用户输入。"""
+    matches = re.findall(r"(?:^|\n)\s*(?:用户|User)\s*[：:]\s*([^\n]+)", session, re.I)
+    return matches[-1].strip() if matches else ""
 
-    豆包 /chat/completion 只接受单条文本，所以首轮把历史拼成一段；
-    这样既保留上下文，又不需要维护服务端会话。
+
+def _clean_text(text: str, *, allow_session_extract: bool = True) -> str:
+    """剥离宿主应用注入的 system-reminder / 元指令，只保留真实用户输入。
+
+    WorkBuddy 会把完整系统提示词塞进 user content 的 <system-reminder> 块，
+    原样转发给豆包会触发内容风控（返回「该内容涉嫌违反豆包使用规范」）。
+    """
+    if not text:
+        return ""
+    cleaned = _SYSTEM_REMINDER_RE.sub("", text)
+    query = _USER_QUERY_RE.search(cleaned)
+    if query:
+        extracted = _STRAY_TAG_RE.sub("", query.group(1)).strip()
+        if extracted:
+            return extracted
+    session = _SESSION_RE.search(cleaned)
+    if session and allow_session_extract:
+        extracted = _extract_session_user(session.group(1))
+        extracted = _STRAY_TAG_RE.sub("", extracted).strip()
+        if extracted:
+            return extracted
+    # 空 <session>\n</session> 或残留标签一律清除，避免出现在发往豆包的文本里
+    cleaned = _SESSION_RE.sub("", cleaned)
+    cleaned = _STRAY_TAG_RE.sub("", cleaned).strip()
+    if any(marker in cleaned for marker in _META_MARKERS):
+        return ""
+    return cleaned
+
+
+def messages_to_prompt(messages: Iterable[Dict[str, Any]]) -> str:
+    """把 OpenAI messages 压成一段干净的豆包 prompt。
+
+    豆包 /chat/completion 只接受单条文本；宿主系统提示词与元指令不转发，
+    仅保留真实对话内容，既避免风控拦截也避免污染豆包会话历史。
     """
     items = [m for m in messages if isinstance(m, dict)]
     if not items:
         return ""
 
-    system_parts: List[str] = []
     dialogue: List[Dict[str, str]] = []
     for message in items:
         role = str(message.get("role") or "user")
-        text = _content_to_text(message.get("content")).strip()
-        if not text:
+        raw = _content_to_text(message.get("content")).strip()
+        if not raw:
             continue
         if role in ("system", "developer"):
-            system_parts.append(text)
-        elif role == "assistant":
-            dialogue.append({"role": "assistant", "text": text})
-        else:
-            dialogue.append({"role": "user", "text": text})
+            # 系统消息仅用于提取 <session> 中的真实用户问题；其余元指令全部丢弃
+            session = _SESSION_RE.search(raw)
+            extracted = _extract_session_user(session.group(1)) if session else ""
+            if extracted:
+                dialogue.append({"role": "user", "text": extracted})
+            continue
+        text = _clean_text(raw)
+        if not text:
+            continue
+        if len(text) > _MAX_TEXT_CHARS:
+            text = text[:_MAX_TEXT_CHARS]
+        dialogue.append({"role": "assistant" if role == "assistant" else "user", "text": text})
 
     if not dialogue:
-        return "\n".join(system_parts)
+        return ""
 
-    # 只保留最后一条 user 作为真正的问题，其余压成上下文
-    last_user_index = -1
-    for index in range(len(dialogue) - 1, -1, -1):
-        if dialogue[index]["role"] == "user":
-            last_user_index = index
-            break
-    if last_user_index < 0:
-        last_user_index = len(dialogue) - 1
-
-    last_text = dialogue[last_user_index]["text"]
-    history = dialogue[:last_user_index]
-    if not history:
-        if system_parts:
-            return "系统：" + "\n".join(system_parts) + "\n用户：" + last_text
-        return last_text
+    dialogue = dialogue[-_MAX_HISTORY_TURNS:]
+    if len(dialogue) == 1:
+        return dialogue[0]["text"]
 
     lines: List[str] = []
-    if system_parts:
-        lines.append("系统：" + "\n".join(system_parts))
-    for entry in history:
-        label = "用户" if entry["role"] == "user" else "助手"
+    for entry in dialogue:
+        label = "助手" if entry["role"] == "assistant" else "用户"
         lines.append(f"{label}：{entry['text']}")
-    lines.append("用户：" + last_text)
     return "\n".join(lines)
 
 

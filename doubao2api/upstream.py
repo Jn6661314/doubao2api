@@ -135,10 +135,17 @@ class UpstreamClient:
     # -- HTTP 客户端 ---------------------------------------------------------
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
+            import os
+            ca_bundle = os.environ.get("DOUBAO_CA_BUNDLE", "").strip()
+            kwargs = {}
+            if ca_bundle:
+                kwargs["verify"] = ca_bundle
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.settings.timeout, connect=30.0),
                 follow_redirects=False,
                 limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+                trust_env=False,  # 绕过本机 Steam++ 代理对 /chat/completion 的 60s 缓冲
+                **kwargs,
             )
         return self._client
 
