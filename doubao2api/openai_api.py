@@ -25,6 +25,7 @@ _META_MARKERS = (
     "ignore previous instructions",
     "Generate a concise, sentence-case title",
 )
+_TITLE_MARKERS = ("Generate a concise, sentence-case title", '"isNewTopic"')
 _MAX_HISTORY_TURNS = 8
 _MAX_TEXT_CHARS = 3000
 
@@ -139,6 +140,33 @@ def messages_to_prompt(
         label = "助手" if entry["role"] == "assistant" else "用户"
         lines.append(f"{label}：{entry['text']}")
     return "\n".join(lines)
+
+
+def is_title_request(messages: Iterable[Dict[str, Any]]) -> bool:
+    """识别宿主自动生成会话标题的元请求（不应消耗豆包会话）。"""
+    joined = "\n".join(
+        _content_to_text(m.get("content"))
+        for m in messages
+        if isinstance(m, dict)
+    )
+    return all(marker in joined for marker in _TITLE_MARKERS)
+
+
+def local_title(messages: Iterable[Dict[str, Any]]) -> str:
+    """从宿主请求里提取真实用户首句，本地生成标题，避免请求豆包。"""
+    joined = "\n".join(
+        _content_to_text(m.get("content"))
+        for m in messages
+        if isinstance(m, dict)
+    )
+    queries = _USER_QUERY_RE.findall(joined)
+    if queries:
+        text = _STRAY_TAG_RE.sub("", queries[-1]).strip()
+    else:
+        session = _SESSION_RE.search(joined)
+        text = _extract_session_user(session.group(1)) if session else ""
+    text = " ".join(text.split()).strip()
+    return text[:24] if text else "新对话"
 
 
 def conversation_keys(messages: Iterable[Dict[str, Any]]) -> List[str]:

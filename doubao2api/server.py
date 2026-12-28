@@ -38,6 +38,8 @@ from .openai_api import (
     build_completion,
     conversation_keys,
     error_body,
+    is_title_request,
+    local_title,
     messages_to_prompt,
     model_object,
     new_completion_id,
@@ -465,17 +467,67 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         reasoning_effort = resolve_reasoning_effort(
             body.get("reasoning_effort"), spec.reasoning_effort
         )
+        stream = bool(body.get("stream"))
+        include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+
+        # 宿主自动生成的标题请求在本地响应，不消耗豆包会话、也不触发上游慢速队列
+        if is_title_request(messages):
+            title_json = json.dumps(
+                {"isNewTopic": True, "title": local_title(messages)},
+                ensure_ascii=False,
+            )
+            model_name = body.get("model") or spec.name
+            if stream:
+                async def _title_stream() -> AsyncIterator[bytes]:
+                    cid = new_completion_id()
+                    created = int(time.time())
+                    yield _sse(
+                        build_chunk(
+                            completion_id=cid,
+                            model=model_name,
+                            created=created,
+                            delta={"role": "assistant", "content": ""},
+                        )
+                    )
+                    yield _sse(
+                        build_chunk(
+                            completion_id=cid,
+                            model=model_name,
+                            created=created,
+                            delta={"content": title_json},
+                            finish_reason="stop",
+                        )
+                    )
+                    yield b"data: [DONE]\n\n"
+
+                return StreamingResponse(
+                    _title_stream(), media_type="text/event-stream", headers=SSE_HEADERS
+                )
+            return JSONResponse(
+                build_completion(
+                    completion_id=new_completion_id(),
+                    model=model_name,
+                    content=title_json,
+                    prompt_text="",
+                )
+            )
+
         conversation_id = (
             x_doubao_conversation_id
             or (body.get("metadata") or {}).get("conversation_id")
             or body.get("conversation_id")
             or ""
         )
-        # 未显式指定会话 ID 时，按历史用户消息序列复用已有的豆包会话
-        # 多轮用上一轮完整序列 keys[-2]，首轮用 keys[-1]（避免标题/正文各建一个会话）
+        # 以同一会话首条用户消息为锚点复用豆包 conversation_id：
+        # 无论宿主每轮附带多少历史或 system-reminder，keys[0] 始终一致
         if not conversation_id and keys:
-            lookup_key = keys[-2] if len(keys) >= 2 else keys[-1]
-            conversation_id = state.conversations.lookup(lookup_key) or ""
+            conversation_id = state.conversations.lookup(keys[0]) or ""
+        log.info(
+            "会话路由 anchor=%s hit=%s conv=%s",
+            keys[0][:8] if keys else "-",
+            bool(conversation_id),
+            conversation_id or "-",
+        )
 
         # 复用会话时上游已有上下文，只发当前最后一条用户消息，避免历史重复
         prompt = messages_to_prompt(messages, reuse_session=bool(conversation_id))
@@ -487,9 +539,6 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             conversation_id=str(conversation_id),
             reasoning_effort=reasoning_effort,
         )
-
-        stream = bool(body.get("stream"))
-        include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 
         if stream:
             return StreamingResponse(
@@ -743,6 +792,19 @@ async def _collect_text(
     return "".join(parts), None
 
 
+def _remember_conversation(
+    state: AppState, history_keys: Optional[List[str]], conversation_id: str
+) -> None:
+    """SSE_ACK 一到就把会话锚点写回映射，避免客户端中途断开导致丢失。"""
+    if not conversation_id or not history_keys:
+        return
+    anchor = history_keys[0]
+    if state.conversations.lookup(anchor) == conversation_id:
+        return
+    state.conversations.remember([anchor], conversation_id)
+    log.info("会话映射已保存 anchor=%s conv=%s", anchor[:8], conversation_id)
+
+
 async def _collect_response(
     state: AppState,
     prompt: str,
@@ -767,14 +829,14 @@ async def _collect_response(
                 reasoning_parts.append(event.text)
             elif event.kind in ("meta", "body_end", "done") and event.state is not None:
                 conversation_id = event.state.conversation_id or conversation_id
+                _remember_conversation(state, history_keys, conversation_id)
             # end_type=1 时正文已完整，无需等建议阶段（实测可省 2~3 秒）
             if event.kind == "body_end":
                 break
     except UpstreamError as exc:
         return JSONResponse(error_body(exc.message, exc.kind, exc.code), status_code=exc.http_status)
 
-    if conversation_id and history_keys:
-        state.conversations.remember(history_keys[-1:], conversation_id)
+    _remember_conversation(state, history_keys, conversation_id)
 
     content = "".join(parts)
     result = build_completion(
@@ -842,9 +904,11 @@ async def _stream_response(
                 return
             elif event.kind == "meta" and event.state is not None:
                 conversation_id = event.state.conversation_id or conversation_id
+                _remember_conversation(state, history_keys, conversation_id)
             elif event.kind in ("body_end", "done"):
                 if event.state is not None:
                     conversation_id = event.state.conversation_id or conversation_id
+                    _remember_conversation(state, history_keys, conversation_id)
                 # 正文已完整（end_type=1）即可收尾，不必等建议/流结束
                 yield _sse(
                     build_chunk(
@@ -875,8 +939,7 @@ async def _stream_response(
     except asyncio.CancelledError:
         raise
 
-    if conversation_id and history_keys:
-        state.conversations.remember(history_keys[-1:], conversation_id)
+    _remember_conversation(state, history_keys, conversation_id)
 
     yield b"data: [DONE]\n\n"
 
