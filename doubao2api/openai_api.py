@@ -8,6 +8,8 @@ import time
 import uuid
 from typing import Any, Dict, Iterable, List, Optional
 
+from .context_md import render_context_md
+
 
 # ── 请求侧 ──────────────────────────────────────────────────────────────────
 
@@ -23,6 +25,24 @@ _IMAGE_LOCAL_PATH_RE = re.compile(
     r"<image_local_path>[\s\S]*?</image_local_path>", re.IGNORECASE
 )
 _IMAGE_MENTION_RE = re.compile(r"\s*@image#\d+:[\w.\-]+")
+_TOOL_NOISE_RE = re.compile(
+    r"^(?:Successfully (?:edited|created|deleted|read|wrote) file|Captured Browser|"
+    r"Attached image\(s\) from tool result|Tool (?:call|result)|Running command|"
+    r"Command (?:completed|exit)|Screenshot (?:saved|captured))",
+    re.IGNORECASE,
+)
+
+
+def _is_tool_noise(text: str) -> bool:
+    """过滤宿主注入的工具执行回执与 JSON 回包，避免污染豆包上下文。"""
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    if _TOOL_NOISE_RE.match(stripped):
+        return True
+    if stripped.startswith("{") and stripped.endswith("}") and '"ok"' in stripped[:40]:
+        return True
+    return False
 _META_MARKERS = (
     "CRITICAL CONSTRAINTS",
     "You are NOT a code generator",
@@ -47,8 +67,12 @@ def _content_to_text(content: Any) -> str:
             if isinstance(item, str):
                 parts.append(item)
             elif isinstance(item, dict):
+                if item.get("type") == "tool_result":
+                    continue
                 if item.get("type") in ("text", "input_text") and item.get("text"):
-                    parts.append(str(item["text"]))
+                    text = str(item["text"])
+                    if not _is_tool_noise(text):
+                        parts.append(text)
         return "".join(parts)
     return str(content)
 
@@ -91,7 +115,7 @@ def _clean_text(text: str, *, allow_session_extract: bool = True) -> str:
     cleaned = strip_image_references(_STRAY_TAG_RE.sub("", cleaned))
     if any(marker in cleaned for marker in _META_MARKERS):
         return ""
-    return cleaned
+    return "" if _is_tool_noise(cleaned) else cleaned
 
 
 _HISTORY_LINE_RE = re.compile(
@@ -106,7 +130,7 @@ def _expand_history_blocks(raw: str) -> List[Dict[str, str]]:
         entries = []
         for q in queries:
             text = strip_image_references(_STRAY_TAG_RE.sub("", q))
-            if text:
+            if text and not _is_tool_noise(text):
                 entries.append({"role": "user", "text": text[:_MAX_TEXT_CHARS]})
         if entries:
             entries[-1]["current"] = True
@@ -124,7 +148,7 @@ def _expand_history_blocks(raw: str) -> List[Dict[str, str]]:
                 else "user"
             )
             text = strip_image_references(_STRAY_TAG_RE.sub("", match.group(2)))
-            if text:
+            if text and not _is_tool_noise(text):
                 entries.append({"role": role, "text": text[:_MAX_TEXT_CHARS]})
     # <session> 历史与本轮 <user_query> 常同时出现在同一条消息里：
     # 必须在历史之后追加当前提问，否则豆包只看到旧上下文、收不到本轮问题。
@@ -168,8 +192,10 @@ def _dialogue_from_messages(messages: Iterable[Dict[str, Any]]) -> List[Dict[str
     dialogue: List[Dict[str, str]] = []
     for message in items:
         role = str(message.get("role") or "user")
+        if role in ("tool", "function"):
+            continue
         raw = _content_to_text(message.get("content")).strip()
-        if not raw:
+        if not raw or _is_tool_noise(raw):
             continue
         if role in ("system", "developer"):
             # 系统消息仅用于提取 <session> 中的真实用户问题；其余元指令全部丢弃
@@ -217,22 +243,12 @@ def messages_to_prompt(
                 return entry["text"]
         return dialogue[-1]["text"]
 
-    dialogue = dialogue[-_MAX_HISTORY_TURNS:]
     if len(dialogue) == 1:
         return dialogue[0]["text"]
-
-    lines: List[str] = []
-    total = 0
-    for entry in reversed(dialogue):
-        label = "助手" if entry["role"] == "assistant" else "用户"
-        line = f"{label}：{entry['text']}"
-        # 优先保留最近的历史与当前提问，避免超长历史把本轮问题挤掉
-        if lines and total + len(line) > _MAX_PROMPT_CHARS:
-            break
-        lines.append(line)
-        total += len(line)
-    lines.reverse()
-    return "\n".join(lines)
+    # 超长/多轮上下文统一转成 Markdown 文档结构对接豆包，避免原始工具回执与超长拼接导致失败
+    return render_context_md(
+        dialogue, max_chars=_MAX_PROMPT_CHARS, max_history=_MAX_HISTORY_TURNS
+    )
 
 
 def is_title_request(messages: Iterable[Dict[str, Any]]) -> bool:

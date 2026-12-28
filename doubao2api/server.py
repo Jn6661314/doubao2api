@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import platform
 import time
 from contextlib import asynccontextmanager, suppress
@@ -52,6 +53,11 @@ from .upstream import (
     UpstreamError,
     UpstreamSession,
 )
+
+# 豆包偶发慢速队列（~62s）会超过 WorkBuddy 等待窗口；首帧超时即换一条新连接重试
+ACK_TIMEOUT = max(1.0, float(os.environ.get("DOUBAO_ACK_TIMEOUT", "12")))
+ACK_RETRIES = max(0, int(os.environ.get("DOUBAO_ACK_RETRIES", "2")))
+SSE_HEARTBEAT = max(1.0, float(os.environ.get("DOUBAO_SSE_HEARTBEAT", "10")))
 
 log = logging.getLogger("doubao2api.server")
 
@@ -893,43 +899,85 @@ async def _interruptable_events(
     aclose生成器，释放 httpx 连接与并发槽。
     """
     token, interrupt = state.claim_stream(anchor)
-    events = _events_with_failover(state, prompt, spec, options, images=images)
     interrupt_task = asyncio.create_task(interrupt.wait())
     # Starlette>=1.11 的 request.is_disconnected() 是一次性非阻塞轮询（立即返回 False），
     # 不能直接 await 后把「任务完成」当成断连；必须循环轮询直到真正返回 True。
     disc_task = _watch_disconnect(request) if request is not None else None
+    events: Optional[AsyncIterator[StreamEvent]] = None
     event_task: Optional[asyncio.Task] = None
+    watchdog: Optional[asyncio.Task] = None
+    attempt = 0
+    got_first = False
     try:
         while True:
+            if events is None:
+                events = _events_with_failover(state, prompt, spec, options, images=images)
             if event_task is None:
                 event_task = asyncio.create_task(anext(events, _EVENT_END))
             waiters: List[asyncio.Task] = [event_task, interrupt_task]
+            if not got_first:
+                watchdog = asyncio.create_task(asyncio.sleep(ACK_TIMEOUT))
+                waiters.append(watchdog)
+            else:
+                watchdog = None
             if disc_task is not None:
                 waiters.append(disc_task)
             done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-            if interrupt_task in done or (disc_task is not None and disc_task in done and disc_task.result()):
+            if interrupt_task in done or (disc_task is not None and disc_task.done() and disc_task.result()):
                 reason = "preempted" if interrupt_task in done else "disconnected"
                 log.info("插话中断上游 anchor=%s reason=%s", anchor[:8] or "-", reason)
                 return
             if disc_task is not None and disc_task.done():
                 # 一次性轮询返回 False，重建监听任务继续等待真正的断连
                 disc_task = _watch_disconnect(request)
-            event = event_task.result()
-            event_task = None
-            if event is _EVENT_END:
-                return
-            yield event
+            if event_task in done:
+                if watchdog is not None:
+                    watchdog.cancel()
+                    with suppress(BaseException):
+                        await watchdog
+                    watchdog = None
+                event = event_task.result()
+                event_task = None
+                got_first = True
+                if event is _EVENT_END:
+                    return
+                yield event
+                continue
+            # 首帧 watchdog 超时：尚未拿到 SSE_ACK，不会多建会话，直接换连接重试
+            if attempt < ACK_RETRIES:
+                attempt += 1
+                log.warning(
+                    "上游首帧超时 %.1fs，重试 %d/%d anchor=%s",
+                    ACK_TIMEOUT, attempt, ACK_RETRIES, anchor[:8] or "-",
+                )
+                event_task.cancel()
+                with suppress(BaseException):
+                    await event_task
+                event_task = None
+                with suppress(BaseException):
+                    await events.aclose()
+                events = None
+                continue
+            log.warning("上游首帧多次超时 anchor=%s", anchor[:8] or "-")
+            yield StreamEvent(
+                kind="error",
+                error=UpstreamError(
+                    f"豆包上游 {ACK_TIMEOUT:.0f}s 未返回首帧，请稍后重试", kind="rate"
+                ),
+            )
+            return
     finally:
         state.release_stream(anchor, token)
-        for task in (event_task, interrupt_task, disc_task):
+        for task in (event_task, interrupt_task, disc_task, watchdog):
             if task is not None and not task.done():
                 task.cancel()
-        for task in (event_task, interrupt_task, disc_task):
+        for task in (event_task, interrupt_task, disc_task, watchdog):
             if task is not None:
                 with suppress(BaseException):
                     await task
-        with suppress(BaseException):
-            await events.aclose()
+        if events is not None:
+            with suppress(BaseException):
+                await events.aclose()
 
 
 async def _collect_text(
@@ -1044,8 +1092,30 @@ async def _stream_response(
 
     text_parts = []
     events = _interruptable_events(state, prompt, spec, options, anchor, request, images=images)
+    event_task: Optional[asyncio.Task] = None
+    heartbeat: Optional[asyncio.Task] = None
     try:
-        async for event in events:
+        while True:
+            if event_task is None:
+                event_task = asyncio.create_task(anext(events, _EVENT_END))
+            if heartbeat is None:
+                heartbeat = asyncio.create_task(asyncio.sleep(SSE_HEARTBEAT))
+            done, _ = await asyncio.wait(
+                [event_task, heartbeat], return_when=asyncio.FIRST_COMPLETED
+            )
+            if heartbeat in done and event_task not in done:
+                # SSE 注释帧保活，防止宿主空闲超时把已发出的回答判成无响应
+                yield b": keepalive\n\n"
+                heartbeat = None
+                continue
+            heartbeat.cancel()
+            with suppress(BaseException):
+                await heartbeat
+            heartbeat = None
+            event = event_task.result()
+            event_task = None
+            if event is _EVENT_END:
+                break
             if event.kind == "text":
                 text_parts.append(event.text)
                 yield _sse(
@@ -1106,6 +1176,13 @@ async def _stream_response(
     except asyncio.CancelledError:
         raise
     finally:
+        for task in (event_task, heartbeat):
+            if task is not None and not task.done():
+                task.cancel()
+        for task in (event_task, heartbeat):
+            if task is not None:
+                with suppress(BaseException):
+                    await task
         with suppress(BaseException):
             await events.aclose()
 
