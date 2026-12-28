@@ -7,7 +7,7 @@ import json
 import logging
 import platform
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -87,6 +87,23 @@ class AppState:
         self.upstream = UpstreamClient(
             settings, self.credentials, self.device_id, self.web_id
         )
+        # 同会话锚点 → (token, interrupt_event)，用于插话时立即抢占旧流
+        self.active_streams: Dict[str, tuple[object, asyncio.Event]] = {}
+
+    def claim_stream(self, anchor: str) -> tuple[object, asyncio.Event]:
+        """登记当前活跃流；若同锚点已有旧流，通知它立刻中止并释放上游连接。"""
+        token = object()
+        interrupt = asyncio.Event()
+        old = self.active_streams.get(anchor)
+        self.active_streams[anchor] = (token, interrupt)
+        if old is not None and old[1] is not interrupt:
+            old[1].set()
+        return token, interrupt
+
+    def release_stream(self, anchor: str, token: object) -> None:
+        current = self.active_streams.get(anchor)
+        if current is not None and current[0] is token:
+            self.active_streams.pop(anchor, None)
 
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
@@ -540,6 +557,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             reasoning_effort=reasoning_effort,
         )
 
+        anchor = keys[0] if keys else ""
         if stream:
             return StreamingResponse(
                 _stream_response(
@@ -550,13 +568,22 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     include_usage,
                     body.get("model") or spec.name,
                     history_keys=keys,
+                    anchor=anchor,
+                    request=request,
                 ),
                 media_type="text/event-stream",
                 headers=SSE_HEADERS,
             )
 
         return await _collect_response(
-            state, prompt, spec, options, body.get("model") or spec.name, history_keys=keys
+            state,
+            prompt,
+            spec,
+            options,
+            body.get("model") or spec.name,
+            history_keys=keys,
+            anchor=anchor,
+            request=request,
         )
 
     # ── 旧版 completions（简单兼容） ─────────────────────────────────────
@@ -777,6 +804,61 @@ async def _events_with_failover(
         raise last_error
 
 
+_EVENT_END = object()
+
+
+async def _interruptable_events(
+    state: AppState,
+    prompt: str,
+    spec: ModelSpec,
+    options: RequestOptions,
+    anchor: str,
+    request: Optional[Request],
+) -> AsyncIterator[StreamEvent]:
+    """驱动上游事件流，支持「处理期间插话」。
+
+    Starlette 在 spec_version>=2.4 下不主动监听客户端断开；旧流若停在等待
+    上游首帧（慢速队列 62s）就会一直占着 semaphore，新消息只能排队，表现为
+    无法插话。这里主动监听断连与同会话抢占，一旦触发立即取消上游迭代并
+    aclose生成器，释放 httpx 连接与并发槽。
+    """
+    token, interrupt = state.claim_stream(anchor)
+    events = _events_with_failover(state, prompt, spec, options)
+    interrupt_task = asyncio.create_task(interrupt.wait())
+    disc_task = (
+        asyncio.create_task(request.is_disconnected()) if request is not None else None
+    )
+    event_task: Optional[asyncio.Task] = None
+    try:
+        while True:
+            if event_task is None:
+                event_task = asyncio.create_task(anext(events, _EVENT_END))
+            waiters: List[asyncio.Task] = [event_task, interrupt_task]
+            if disc_task is not None:
+                waiters.append(disc_task)
+            done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            if interrupt_task in done or (disc_task is not None and disc_task in done):
+                reason = "preempted" if interrupt_task in done else "disconnected"
+                log.info("插话中断上游 anchor=%s reason=%s", anchor[:8] or "-", reason)
+                return
+            event = event_task.result()
+            event_task = None
+            if event is _EVENT_END:
+                return
+            yield event
+    finally:
+        state.release_stream(anchor, token)
+        for task in (event_task, interrupt_task, disc_task):
+            if task is not None and not task.done():
+                task.cancel()
+        for task in (event_task, interrupt_task, disc_task):
+            if task is not None:
+                with suppress(BaseException):
+                    await task
+        with suppress(BaseException):
+            await events.aclose()
+
+
 async def _collect_text(
     state: AppState, prompt: str, spec: ModelSpec, options: RequestOptions
 ) -> tuple[str, Optional[UpstreamError]]:
@@ -812,12 +894,15 @@ async def _collect_response(
     options: RequestOptions,
     model_name: str,
     history_keys: Optional[List[str]] = None,
+    anchor: str = "",
+    request: Optional[Request] = None,
 ):
     parts = []
     reasoning_parts = []
     conversation_id = ""
+    events = _interruptable_events(state, prompt, spec, options, anchor, request)
     try:
-        async for event in _events_with_failover(state, prompt, spec, options):
+        async for event in events:
             if event.kind == "error":
                 return JSONResponse(
                     error_body(event.error.message, event.error.kind, event.error.code),
@@ -835,6 +920,9 @@ async def _collect_response(
                 break
     except UpstreamError as exc:
         return JSONResponse(error_body(exc.message, exc.kind, exc.code), status_code=exc.http_status)
+    finally:
+        with suppress(BaseException):
+            await events.aclose()
 
     _remember_conversation(state, history_keys, conversation_id)
 
@@ -861,6 +949,8 @@ async def _stream_response(
     include_usage: bool,
     model_name: str,
     history_keys: Optional[List[str]] = None,
+    anchor: str = "",
+    request: Optional[Request] = None,
 ) -> AsyncIterator[bytes]:
     completion_id = new_completion_id()
     created = int(time.time())
@@ -877,8 +967,9 @@ async def _stream_response(
     )
 
     text_parts = []
+    events = _interruptable_events(state, prompt, spec, options, anchor, request)
     try:
-        async for event in _events_with_failover(state, prompt, spec, options):
+        async for event in events:
             if event.kind == "text":
                 text_parts.append(event.text)
                 yield _sse(
@@ -938,6 +1029,9 @@ async def _stream_response(
         return
     except asyncio.CancelledError:
         raise
+    finally:
+        with suppress(BaseException):
+            await events.aclose()
 
     _remember_conversation(state, history_keys, conversation_id)
 

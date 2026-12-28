@@ -84,9 +84,9 @@ class Settings:
         default_factory=lambda: _env_str("DOUBAO_BOT_ID", "7338286299411103781")
     )
     timeout: int = field(default_factory=lambda: _env_int("DOUBAO_TIMEOUT", 300))
-    # 单账号串行更安全（豆包对并发较敏感）；需要提速可调大
+    # 允许插话请求在旧流关闭窗口内立即发起；同会话仍由 server 层抢占保证串行
     max_concurrency: int = field(
-        default_factory=lambda: max(1, _env_int("DOUBAO_MAX_CONCURRENCY", 1))
+        default_factory=lambda: max(1, _env_int("DOUBAO_MAX_CONCURRENCY", 2))
     )
     max_retries: int = field(
         default_factory=lambda: max(0, _env_int("DOUBAO_MAX_RETRIES", 2))
