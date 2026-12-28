@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import time
 import urllib.parse
 import uuid
@@ -774,8 +775,15 @@ class UpstreamClient:
         if event_name == "SSE_HEARTBEAT" or event_name == "STREAM_TIMEOUT_CONTROL":
             return
 
+        # 记录每种不同结构的上游帧一次，便于按真实字段补齐工具状态解析，不刷屏
+        shape = _frame_shape(event_name, data)
+        if shape and shape not in state.seen_shapes and len(state.seen_shapes) < 40:
+            state.seen_shapes.add(shape)
+            log.info("上游帧形态 %s", shape)
+
         async def _emit_status(status_text: str) -> AsyncIterator["StreamEvent"]:
-            if status_text and status_text != state.last_status:
+            if status_text and status_text not in state.emitted_statuses:
+                state.emitted_statuses.add(status_text)
                 state.last_status = status_text
                 yield StreamEvent(kind="status", text=status_text)
 
@@ -838,7 +846,12 @@ class UpstreamClient:
             return
 
         if event_name == "STREAM_CHUNK":
-            for op in data.get("patch_op") or []:
+            ops = data.get("patch_op") or []
+            if not ops:
+                for piece in _collect_status_strings(data):
+                    async for ev in _emit_status(piece):
+                        yield ev
+            for op in ops:
                 if not isinstance(op, dict):
                     continue
                 try:
@@ -943,6 +956,8 @@ class StreamState:
     # thinking_block 是快照，同一标题会反复下发，用它去重
     last_reasoning: str = ""
     last_status: str = ""
+    seen_shapes: set = field(default_factory=set)
+    emitted_statuses: set = field(default_factory=set)
 
     @property
     def text(self) -> str:
@@ -973,29 +988,84 @@ _KNOWN_EVENTS = {
 _STATUS_CAPTURE = Path(__file__).resolve().parent.parent / ".doubao2api-sse-capture.jsonl"
 
 
+_META_KEYS = {
+    "id", "uid", "logid", "log_id", "request_id", "trace_id", "code", "err_code",
+    "error_code", "version", "ts", "timestamp", "index", "is_finish", "status_code",
+    "section_id", "conversation_id", "question_id", "message_id", "answer_message_id",
+    "model_type", "ext", "extra", "meta", "type", "block_type", "patch_object",
+}
+
+
+def _frame_shape(event_name: str, data: Dict[str, Any]) -> str:
+    """生成上游帧的结构指纹，仅用于日志识别工具状态字段。"""
+    keys = ",".join(sorted(str(k) for k in data.keys())[:12])
+    ops = data.get("patch_op")
+    patches: List[str] = []
+    blocks: List[str] = []
+    if isinstance(ops, list):
+        for op in ops[:10]:
+            if isinstance(op, dict):
+                patches.append(str(op.get("patch_object", "?")))
+                val = op.get("patch_value") or {}
+                cb = val.get("content_block") if isinstance(val, dict) else None
+                if isinstance(cb, list):
+                    for b in cb[:10]:
+                        if isinstance(b, dict):
+                            blocks.append(str(b.get("block_type", "?")))
+    content = data.get("content") or {}
+    cb = content.get("content_block") if isinstance(content, dict) else None
+    if isinstance(cb, list):
+        for b in cb[:10]:
+            if isinstance(b, dict):
+                blocks.append(str(b.get("block_type", "?")))
+    msg = data.get("message") or {}
+    cb = msg.get("content_block") if isinstance(msg, dict) else None
+    if isinstance(cb, list):
+        for b in cb[:10]:
+            if isinstance(b, dict):
+                blocks.append(str(b.get("block_type", "?")))
+    parts = [f"event={event_name}", f"keys=[{keys}]"]
+    if patches:
+        parts.append("patch=" + "/".join(dict.fromkeys(patches)))
+    if blocks:
+        parts.append("block=" + "/".join(dict.fromkeys(blocks)))
+    return " ".join(parts)
+
+
 def _collect_status_strings(value: Any, depth: int = 0) -> List[str]:
-    """从工具/状态结构里提取简短可读的状态文案。"""
+    """从工具/状态结构里提取可读的状态与工具输出文案。"""
     out: List[str] = []
-    if depth > 4 or value is None:
+    if depth > 5 or value is None:
         return out
     if isinstance(value, str):
-        text = value.strip()
-        if text and len(text) <= 240 and not text.startswith(("http", "{", "[")):
+        text = " ".join(value.split())
+        if (
+            text
+            and 2 <= len(text) <= 600
+            and not text.startswith(("http", "{", "[", "<", "data:"))
+            and not re.fullmatch(r"[0-9a-fA-F_\-\.:]+", text)
+        ):
             out.append(text)
         return out
+    if isinstance(value, (int, float, bool)):
+        return out
     if isinstance(value, list):
-        for item in value[:8]:
+        for item in value[:12]:
             out.extend(_collect_status_strings(item, depth + 1))
         return out
     if isinstance(value, dict):
         for key in _STATUS_KEYS:
+            if key in _META_KEYS:
+                continue
             item = value.get(key)
-            if isinstance(item, (str, int, float, bool)) and item not in (None, "", 0):
+            if isinstance(item, str):
                 out.extend(_collect_status_strings(item, depth + 1))
         for key, item in value.items():
-            if key in _STATUS_KEYS or key.startswith(("icon", "url", "image")):
+            if key in _STATUS_KEYS or key in _META_KEYS or key.startswith(("icon", "url", "image")):
                 continue
-            if isinstance(item, (dict, list)):
+            if isinstance(item, str):
+                out.extend(_collect_status_strings(item, depth + 1))
+            elif isinstance(item, (dict, list)):
                 out.extend(_collect_status_strings(item, depth + 1))
     return list(dict.fromkeys(out))
 

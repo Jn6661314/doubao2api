@@ -469,6 +469,48 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 return JSONResponse(model_object(spec))
         return JSONResponse(error_body(f"model not found: {model_id}", "bad_request"), status_code=404)
 
+    # ── 停止/中断控制（WorkBuddy 点「停止」时调用） ────────────────────
+    async def _control_completion(request: Request) -> Dict[str, Any]:
+        state: AppState = ctx(request)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        log.info(
+            "收到停止控制 path=%s body=%s",
+            request.url.path,
+            json.dumps(body, ensure_ascii=False)[:500],
+        )
+        action = str(
+            body.get("action")
+            or body.get("type")
+            or body.get("command")
+            or body.get("signal")
+            or "stop"
+        ).lower()
+        if action in ("stop", "abort", "cancel", "interrupt", "delete", "close"):
+            anchors = list(state.active_streams.keys())
+            for _, interrupt in state.active_streams.values():
+                interrupt.set()
+            log.info("停止控制已中断 %d 条活跃流 action=%s", len(anchors), action)
+            return {"ok": True, "aborted": len(anchors), "action": action}
+        return {"ok": True, "aborted": 0, "action": action}
+
+    for _path in (
+        "/v1/chat/completions/control",
+        "/v1/chat/completions/abort",
+        "/v1/chat/completions/cancel",
+    ):
+        app.add_api_route(
+            _path,
+            _control_completion,
+            methods=["POST"],
+            dependencies=[Depends(require_auth)],
+            include_in_schema=False,
+        )
+
     # ── 对话补全 ────────────────────────────────────────────────────────
     @app.post("/v1/chat/completions", dependencies=[Depends(require_auth)])
     async def v1_chat_completions(
@@ -815,10 +857,11 @@ async def _events_with_failover(
         buffered: List[StreamEvent] = []
         committed = False
         error: Optional[UpstreamError] = None
+        stream_iter = state.upstream.stream(
+            prompt, spec, options, session=session, images=images
+        )
         try:
-            async for event in state.upstream.stream(
-                prompt, spec, options, session=session, images=images
-            ):
+            async for event in stream_iter:
                 if event.kind == "error":
                     error = event.error
                     break
@@ -838,6 +881,10 @@ async def _events_with_failover(
             raise
         except UpstreamError as exc:
             error = exc
+        finally:
+            # 显式关闭上游 SSE 生成器，立即断开 httpx 连接，让豆包停止生成
+            with suppress(BaseException):
+                await stream_iter.aclose()
 
         if error is None:
             for item in buffered:
@@ -1137,13 +1184,15 @@ async def _stream_response(
                     )
                 )
             elif event.kind == "status":
+                # WorkBuddy 会把 reasoning_content 折叠成「深度思考中」，工具状态必须走
+                # 正文增量 content 才会实时显示在对话区。
                 log.info("中间工具状态: %s", event.text[:180])
                 yield _sse(
                     build_chunk(
                         completion_id=completion_id,
                         model=model_name,
                         created=created,
-                        delta={"reasoning_content": f"[工具] {event.text}"},
+                        delta={"content": f"\n> [工具] {event.text}\n\n"},
                     )
                 )
             elif event.kind == "error":
