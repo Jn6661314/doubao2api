@@ -472,8 +472,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             or ""
         )
         # 未显式指定会话 ID 时，按历史用户消息序列复用已有的豆包会话
-        if not conversation_id and len(keys) >= 2:
-            conversation_id = state.conversations.lookup(keys[-2]) or ""
+        # 多轮用上一轮完整序列 keys[-2]，首轮用 keys[-1]（避免标题/正文各建一个会话）
+        if not conversation_id and keys:
+            lookup_key = keys[-2] if len(keys) >= 2 else keys[-1]
+            conversation_id = state.conversations.lookup(lookup_key) or ""
 
         # 复用会话时上游已有上下文，只发当前最后一条用户消息，避免历史重复
         prompt = messages_to_prompt(messages, reuse_session=bool(conversation_id))
