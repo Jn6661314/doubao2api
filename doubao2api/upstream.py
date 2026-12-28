@@ -812,7 +812,7 @@ class UpstreamClient:
             ext = message.get("ext") or {}
             if ext.get("model_type"):
                 state.model_type = ext["model_type"]
-            for piece in _collect_status_strings(message.get("content_block") or message):
+            for piece in _collect_status_strings(message):
                 async for ev in _emit_status(piece):
                     yield ev
             return
@@ -974,12 +974,15 @@ class StreamEvent:
 
 # ── 中间工具/步骤状态 ───────────────────────────────────────────────────────
 
+# 只认明确的工具语义字段。text/content/message/brief 等通用正文容器绝不纳入，
+# 否则正文分片会被当成「工具状态」插进最终回答。
 _STATUS_KEYS = (
-    "tool_name", "tool_status", "status", "title", "streaming_title", "finish_title",
-    "name", "description", "desc", "summary", "step", "action", "tool", "plugin",
-    "skill", "stage", "state", "sub_title", "subtitle", "label", "message", "text",
-    "content", "progress", "phase", "tool_call_name", "function_name",
+    "tool_name", "tool_status", "tool_call_name", "function_name",
+    "tool", "plugin", "skill", "stage", "phase", "step", "action",
+    "status", "title", "streaming_title", "finish_title", "sub_title",
+    "subtitle", "label", "progress", "description", "desc",
 )
+_STATUS_MAX_CHARS = 200
 _KNOWN_EVENTS = {
     "SSE_HEARTBEAT", "STREAM_TIMEOUT_CONTROL", "SSE_ACK", "FULL_MSG_NOTIFY",
     "STREAM_MSG_NOTIFY", "CHUNK_DELTA", "STREAM_CHUNK", "SSE_REPLY_END",
@@ -1033,7 +1036,7 @@ def _frame_shape(event_name: str, data: Dict[str, Any]) -> str:
 
 
 def _collect_status_strings(value: Any, depth: int = 0) -> List[str]:
-    """从工具/状态结构里提取可读的状态与工具输出文案。"""
+    """只从明确的工具语义字段提取状态文案，绝不扫描正文容器字段。"""
     out: List[str] = []
     if depth > 5 or value is None:
         return out
@@ -1041,9 +1044,11 @@ def _collect_status_strings(value: Any, depth: int = 0) -> List[str]:
         text = " ".join(value.split())
         if (
             text
-            and 2 <= len(text) <= 600
+            and 2 <= len(text) <= _STATUS_MAX_CHARS
             and not text.startswith(("http", "{", "[", "<", "data:"))
             and not re.fullmatch(r"[0-9a-fA-F_\-\.:]+", text)
+            and "|" not in text
+            and "**" not in text
         ):
             out.append(text)
         return out
@@ -1055,17 +1060,14 @@ def _collect_status_strings(value: Any, depth: int = 0) -> List[str]:
         return out
     if isinstance(value, dict):
         for key in _STATUS_KEYS:
-            if key in _META_KEYS:
-                continue
             item = value.get(key)
             if isinstance(item, str):
                 out.extend(_collect_status_strings(item, depth + 1))
+        # 只递归嵌套结构，不把其他键下的裸字符串当状态
         for key, item in value.items():
             if key in _STATUS_KEYS or key in _META_KEYS or key.startswith(("icon", "url", "image")):
                 continue
-            if isinstance(item, str):
-                out.extend(_collect_status_strings(item, depth + 1))
-            elif isinstance(item, (dict, list)):
+            if isinstance(item, (dict, list)):
                 out.extend(_collect_status_strings(item, depth + 1))
     return list(dict.fromkeys(out))
 
@@ -1081,7 +1083,7 @@ def _status_from_blocks(blocks: Any) -> List[str]:
         block_type = block.get("block_type")
         if block_type in (10000, 10040):
             continue
-        pieces = _collect_status_strings(block.get("content") or block)
+        pieces = _collect_status_strings(block)
         if pieces:
             out.append(f"[类型{block_type}] " + " · ".join(pieces[:3]))
     return out

@@ -741,6 +741,14 @@ def _human_duration(seconds: int) -> str:
     return f"{days} 天 {hours} 小时"
 
 
+def _looks_like_prose(text: str) -> bool:
+    """识别误混进工具状态的中文正文长句。"""
+    if len(text) <= 20 or "·" in text or "[类型" in text or "/" in text:
+        return False
+    punctuation = sum(text.count(ch) for ch in "，。；：、！？")
+    return punctuation >= 2
+
+
 def _sse(payload: Dict[str, Any]) -> bytes:
     return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
 
@@ -1185,14 +1193,27 @@ async def _stream_response(
                 )
             elif event.kind == "status":
                 # WorkBuddy 会把 reasoning_content 折叠成「深度思考中」，工具状态必须走
-                # 正文增量 content 才会实时显示在对话区。
-                log.info("中间工具状态: %s", event.text[:180])
+                # 正文增量 content 才会实时显示在对话区；严格排除正文片段，避免污染最终回答。
+                text = event.text.strip()
+                if (
+                    not text
+                    or len(text) > 200
+                    or "|" in text
+                    or "**" in text
+                    or _looks_like_prose(text)
+                    or any(
+                        len(part) > 12 and (text in part or part in text)
+                        for part in text_parts
+                    )
+                ):
+                    continue
+                log.info("中间工具状态: %s", text[:180])
                 yield _sse(
                     build_chunk(
                         completion_id=completion_id,
                         model=model_name,
                         created=created,
-                        delta={"content": f"\n> [工具] {event.text}\n\n"},
+                        delta={"content": f"\n> [工具] {text}\n\n"},
                     )
                 )
             elif event.kind == "error":
