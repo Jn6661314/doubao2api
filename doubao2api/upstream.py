@@ -774,6 +774,19 @@ class UpstreamClient:
         if event_name == "SSE_HEARTBEAT" or event_name == "STREAM_TIMEOUT_CONTROL":
             return
 
+        async def _emit_status(status_text: str) -> AsyncIterator["StreamEvent"]:
+            if status_text and status_text != state.last_status:
+                state.last_status = status_text
+                yield StreamEvent(kind="status", text=status_text)
+
+        if event_name not in _KNOWN_EVENTS:
+            _capture_unknown(event_name, raw)
+            log.info("中间状态事件 event=%s raw=%s", event_name, raw[:300].replace("\n", " "))
+            for piece in _collect_status_strings(data):
+                async for ev in _emit_status(piece):
+                    yield ev
+            return
+
         if event_name == "SSE_ACK":
             ack = data.get("ack_client_meta") or {}
             if ack.get("conversation_id"):
@@ -791,6 +804,9 @@ class UpstreamClient:
             ext = message.get("ext") or {}
             if ext.get("model_type"):
                 state.model_type = ext["model_type"]
+            for piece in _collect_status_strings(message.get("content_block") or message):
+                async for ev in _emit_status(piece):
+                    yield ev
             return
 
         if event_name == "STREAM_MSG_NOTIFY":
@@ -809,6 +825,9 @@ class UpstreamClient:
                     continue
                 state.last_reasoning = piece
                 yield StreamEvent(kind="reasoning", text=piece)
+            for piece in _status_from_blocks(content.get("content_block")):
+                async for ev in _emit_status(piece):
+                    yield ev
             return
 
         if event_name == "CHUNK_DELTA":
@@ -836,10 +855,17 @@ class UpstreamClient:
                             continue
                         state.last_reasoning = piece
                         yield StreamEvent(kind="reasoning", text=piece)
+                    for piece in _status_from_blocks(value.get("content_block")):
+                        async for ev in _emit_status(piece):
+                            yield ev
                 elif target == 50:
                     ext = value.get("ext") or {}
                     if ext.get("is_finish") in ("1", 1):
                         state.is_finish = True
+                else:
+                    for piece in _collect_status_strings(value):
+                        async for ev in _emit_status(piece):
+                            yield ev
             return
 
         if event_name == "SSE_REPLY_END":
@@ -916,6 +942,7 @@ class StreamState:
     text_parts: List[str] = field(default_factory=list)
     # thinking_block 是快照，同一标题会反复下发，用它去重
     last_reasoning: str = ""
+    last_status: str = ""
 
     @property
     def text(self) -> str:
@@ -924,10 +951,80 @@ class StreamState:
 
 @dataclass
 class StreamEvent:
-    kind: str  # meta | text | reasoning | body_end | done | error
+    kind: str  # meta | text | reasoning | status | body_end | done | error
     text: str = ""
     state: Optional[StreamState] = None
     error: Optional[UpstreamError] = None
+
+
+# ── 中间工具/步骤状态 ───────────────────────────────────────────────────────
+
+_STATUS_KEYS = (
+    "tool_name", "tool_status", "status", "title", "streaming_title", "finish_title",
+    "name", "description", "desc", "summary", "step", "action", "tool", "plugin",
+    "skill", "stage", "state", "sub_title", "subtitle", "label", "message", "text",
+    "content", "progress", "phase", "tool_call_name", "function_name",
+)
+_KNOWN_EVENTS = {
+    "SSE_HEARTBEAT", "STREAM_TIMEOUT_CONTROL", "SSE_ACK", "FULL_MSG_NOTIFY",
+    "STREAM_MSG_NOTIFY", "CHUNK_DELTA", "STREAM_CHUNK", "SSE_REPLY_END",
+    "STREAM_ERROR", "gateway-error",
+}
+_STATUS_CAPTURE = Path(__file__).resolve().parent.parent / ".doubao2api-sse-capture.jsonl"
+
+
+def _collect_status_strings(value: Any, depth: int = 0) -> List[str]:
+    """从工具/状态结构里提取简短可读的状态文案。"""
+    out: List[str] = []
+    if depth > 4 or value is None:
+        return out
+    if isinstance(value, str):
+        text = value.strip()
+        if text and len(text) <= 240 and not text.startswith(("http", "{", "[")):
+            out.append(text)
+        return out
+    if isinstance(value, list):
+        for item in value[:8]:
+            out.extend(_collect_status_strings(item, depth + 1))
+        return out
+    if isinstance(value, dict):
+        for key in _STATUS_KEYS:
+            item = value.get(key)
+            if isinstance(item, (str, int, float, bool)) and item not in (None, "", 0):
+                out.extend(_collect_status_strings(item, depth + 1))
+        for key, item in value.items():
+            if key in _STATUS_KEYS or key.startswith(("icon", "url", "image")):
+                continue
+            if isinstance(item, (dict, list)):
+                out.extend(_collect_status_strings(item, depth + 1))
+    return list(dict.fromkeys(out))
+
+
+def _status_from_blocks(blocks: Any) -> List[str]:
+    """从非正文/非思考 block 中提取工具执行状态。"""
+    out: List[str] = []
+    if not isinstance(blocks, list):
+        return out
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("block_type")
+        if block_type in (10000, 10040):
+            continue
+        pieces = _collect_status_strings(block.get("content") or block)
+        if pieces:
+            out.append(f"[类型{block_type}] " + " · ".join(pieces[:3]))
+    return out
+
+
+def _capture_unknown(event_name: str, raw: str) -> None:
+    """把未识别的上游帧落盘，便于补充解析而不额外发起请求。"""
+    try:
+        with _STATUS_CAPTURE.open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps({"event": event_name, "raw": raw[:4000]}, ensure_ascii=False) + "\n")
+            fp.flush()
+    except OSError:
+        pass
 
 
 # ── 工具函数 ────────────────────────────────────────────────────────────────

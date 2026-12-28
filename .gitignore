@@ -9,6 +9,7 @@ venv/
 .doubao2api-conversations.json
 .doubao2api-image-cache.json
 .doubao2api-contexts/
+.doubao2api-sse-capture.jsonl
 config.json
 *.log
 

@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Dict, List, Optional
 
-MAX_MD_CHARS = 24000
+MAX_MD_CHARS = 10000
 MAX_SAVED_FILES = 40
 CONTEXT_DIR = Path(__file__).resolve().parent.parent / ".doubao2api-contexts"
 _lock = threading.Lock()

@@ -50,9 +50,9 @@ _META_MARKERS = (
     "Generate a concise, sentence-case title",
 )
 _TITLE_MARKERS = ("Generate a concise, sentence-case title", '"isNewTopic"')
-_MAX_HISTORY_TURNS = 16
-_MAX_TEXT_CHARS = 4000
-_MAX_PROMPT_CHARS = 24000
+_MAX_HISTORY_TURNS = 10
+_MAX_TEXT_CHARS = 3000
+_MAX_PROMPT_CHARS = 10000
 
 
 def _content_to_text(content: Any) -> str:

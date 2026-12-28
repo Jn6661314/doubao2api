@@ -54,9 +54,10 @@ from .upstream import (
     UpstreamSession,
 )
 
-# 豆包偶发慢速队列（~62s）会超过 WorkBuddy 等待窗口；首帧超时即换一条新连接重试
-ACK_TIMEOUT = max(1.0, float(os.environ.get("DOUBAO_ACK_TIMEOUT", "12")))
-ACK_RETRIES = max(0, int(os.environ.get("DOUBAO_ACK_RETRIES", "2")))
+# 豆包长上下文处理常需 40~70s：绝不能提前给宿主报错，否则豆包仍在跑而 WB 已结束。
+# 靠 SSE 心跳保持连接，等待上游真实返回；仅在极长无响应时兜底报错（0 表示禁用看门狗）。
+ACK_TIMEOUT = float(os.environ.get("DOUBAO_ACK_TIMEOUT", "240"))
+ACK_RETRIES = max(0, int(os.environ.get("DOUBAO_ACK_RETRIES", "0")))
 SSE_HEARTBEAT = max(1.0, float(os.environ.get("DOUBAO_SSE_HEARTBEAT", "10")))
 
 log = logging.getLogger("doubao2api.server")
@@ -823,7 +824,7 @@ async def _events_with_failover(
                     break
                 if not committed:
                     buffered.append(event)
-                    if event.kind in ("text", "reasoning"):
+                    if event.kind in ("text", "reasoning", "status"):
                         # 一旦有正文就记成功：下游可能拿到 body_end 就断开流
                         if session.account_id:
                             state.accounts.mark_success(session.account_id)
@@ -915,7 +916,7 @@ async def _interruptable_events(
             if event_task is None:
                 event_task = asyncio.create_task(anext(events, _EVENT_END))
             waiters: List[asyncio.Task] = [event_task, interrupt_task]
-            if not got_first:
+            if not got_first and ACK_TIMEOUT > 0:
                 watchdog = asyncio.create_task(asyncio.sleep(ACK_TIMEOUT))
                 waiters.append(watchdog)
             else:
@@ -1033,7 +1034,7 @@ async def _collect_response(
                 )
             if event.kind == "text":
                 parts.append(event.text)
-            elif event.kind == "reasoning":
+            elif event.kind in ("reasoning", "status"):
                 reasoning_parts.append(event.text)
             elif event.kind in ("meta", "body_end", "done") and event.state is not None:
                 conversation_id = event.state.conversation_id or conversation_id
@@ -1133,6 +1134,16 @@ async def _stream_response(
                         model=model_name,
                         created=created,
                         delta={"reasoning_content": event.text},
+                    )
+                )
+            elif event.kind == "status":
+                log.info("中间工具状态: %s", event.text[:180])
+                yield _sse(
+                    build_chunk(
+                        completion_id=completion_id,
+                        model=model_name,
+                        created=created,
+                        delta={"reasoning_content": f"[工具] {event.text}"},
                     )
                 )
             elif event.kind == "error":
