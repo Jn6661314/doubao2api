@@ -20,6 +20,7 @@ from . import __version__
 from .accounts import STRATEGIES, AccountStore
 from .config import Settings, get_settings
 from .conversation_store import ConversationStore
+from .image_upload import decode_image, extract_image_refs
 from .credentials import (
     CredentialStore,
     build_cookie_header,
@@ -535,10 +536,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             or body.get("conversation_id")
             or ""
         )
-        # 以同一会话首条用户消息为锚点复用豆包 conversation_id：
-        # 无论宿主每轮附带多少历史或 system-reminder，keys[0] 始终一致
+        # 以同一会话首条用户消息为锚点复用豆包 conversation_id；
+        # 兼容历史会话首条消息变化：再按上一轮完整序列 keys[-2] 查找
         if not conversation_id and keys:
-            conversation_id = state.conversations.lookup(keys[0]) or ""
+            for candidate in dict.fromkeys((keys[0], keys[-2] if len(keys) >= 2 else "")):
+                if candidate:
+                    conversation_id = state.conversations.lookup(candidate) or ""
+                    if conversation_id:
+                        break
         log.info(
             "会话路由 anchor=%s hit=%s conv=%s",
             keys[0][:8] if keys else "-",
@@ -546,8 +551,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             conversation_id or "-",
         )
 
-        # 复用会话时上游已有上下文，只发当前最后一条用户消息，避免历史重复
+        # 复用会话时上游已有上下文，只发当前最后一条用户消息，避免历史重复；
+        # 未命中映射时 messages_to_prompt 会把已有历史一并交给豆包
         prompt = messages_to_prompt(messages, reuse_session=bool(conversation_id))
+        images = await _prepare_images(state, messages)
         if not prompt.strip():
             return JSONResponse(error_body("empty prompt", "bad_request"), status_code=400)
 
@@ -570,6 +577,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     history_keys=keys,
                     anchor=anchor,
                     request=request,
+                    images=images,
                 ),
                 media_type="text/event-stream",
                 headers=SSE_HEADERS,
@@ -584,6 +592,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             history_keys=keys,
             anchor=anchor,
             request=request,
+            images=images,
         )
 
     # ── 旧版 completions（简单兼容） ─────────────────────────────────────
@@ -735,8 +744,43 @@ def _sessions(state: AppState) -> List[UpstreamSession]:
     ]
 
 
+async def _prepare_images(
+    state: AppState, messages: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """把宿主传入的图片（base64 / URL / 本地路径）上传为豆包附件块。"""
+    refs = extract_image_refs(messages)
+    if not refs:
+        return []
+    sessions = _sessions(state)
+    session = sessions[0] if sessions else None
+    client = state.upstream._get_client()
+    attachments: List[Dict[str, Any]] = []
+    for ref in refs:
+        try:
+            if ref.source == "url":
+                resp = await client.get(ref.value, timeout=20.0)
+                data = resp.content if resp.status_code == 200 else None
+            else:
+                data = decode_image(ref, None)
+            if not data:
+                log.warning("图片读取失败: %s", ref.value[:120])
+                continue
+            att = await state.upstream.upload_image_bytes(
+                data, ref.filename, ref.format, session=session
+            )
+            if att:
+                attachments.append(att)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("图片处理失败（%s）: %s", ref.filename, str(exc)[:200])
+    return attachments
+
+
 async def _events_with_failover(
-    state: AppState, prompt: str, spec: ModelSpec, options: RequestOptions
+    state: AppState,
+    prompt: str,
+    spec: ModelSpec,
+    options: RequestOptions,
+    images: Optional[List[Dict[str, Any]]] = None,
 ) -> AsyncIterator[StreamEvent]:
     """带账号切换的事件流。
 
@@ -757,7 +801,7 @@ async def _events_with_failover(
         error: Optional[UpstreamError] = None
         try:
             async for event in state.upstream.stream(
-                prompt, spec, options, session=session
+                prompt, spec, options, session=session, images=images
             ):
                 if event.kind == "error":
                     error = event.error
@@ -814,6 +858,7 @@ async def _interruptable_events(
     options: RequestOptions,
     anchor: str,
     request: Optional[Request],
+    images: Optional[List[Dict[str, Any]]] = None,
 ) -> AsyncIterator[StreamEvent]:
     """驱动上游事件流，支持「处理期间插话」。
 
@@ -823,7 +868,7 @@ async def _interruptable_events(
     aclose生成器，释放 httpx 连接与并发槽。
     """
     token, interrupt = state.claim_stream(anchor)
-    events = _events_with_failover(state, prompt, spec, options)
+    events = _events_with_failover(state, prompt, spec, options, images=images)
     interrupt_task = asyncio.create_task(interrupt.wait())
     disc_task = (
         asyncio.create_task(request.is_disconnected()) if request is not None else None
@@ -880,11 +925,12 @@ def _remember_conversation(
     """SSE_ACK 一到就把会话锚点写回映射，避免客户端中途断开导致丢失。"""
     if not conversation_id or not history_keys:
         return
-    anchor = history_keys[0]
-    if state.conversations.lookup(anchor) == conversation_id:
+    anchors = list(dict.fromkeys((history_keys[0], history_keys[-2] if len(history_keys) >= 2 else "")))
+    anchors = [a for a in anchors if a]
+    if all(state.conversations.lookup(a) == conversation_id for a in anchors):
         return
-    state.conversations.remember([anchor], conversation_id)
-    log.info("会话映射已保存 anchor=%s conv=%s", anchor[:8], conversation_id)
+    state.conversations.remember(anchors, conversation_id)
+    log.info("会话映射已保存 anchor=%s conv=%s", anchors[0][:8], conversation_id)
 
 
 async def _collect_response(
@@ -896,11 +942,12 @@ async def _collect_response(
     history_keys: Optional[List[str]] = None,
     anchor: str = "",
     request: Optional[Request] = None,
+    images: Optional[List[Dict[str, Any]]] = None,
 ):
     parts = []
     reasoning_parts = []
     conversation_id = ""
-    events = _interruptable_events(state, prompt, spec, options, anchor, request)
+    events = _interruptable_events(state, prompt, spec, options, anchor, request, images=images)
     try:
         async for event in events:
             if event.kind == "error":
@@ -951,6 +998,7 @@ async def _stream_response(
     history_keys: Optional[List[str]] = None,
     anchor: str = "",
     request: Optional[Request] = None,
+    images: Optional[List[Dict[str, Any]]] = None,
 ) -> AsyncIterator[bytes]:
     completion_id = new_completion_id()
     created = int(time.time())
@@ -967,7 +1015,7 @@ async def _stream_response(
     )
 
     text_parts = []
-    events = _interruptable_events(state, prompt, spec, options, anchor, request)
+    events = _interruptable_events(state, prompt, spec, options, anchor, request, images=images)
     try:
         async for event in events:
             if event.kind == "text":

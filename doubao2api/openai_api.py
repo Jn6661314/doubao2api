@@ -17,8 +17,12 @@ _SYSTEM_REMINDER_RE = re.compile(
 _USER_QUERY_RE = re.compile(r"<user_query>([\s\S]*?)</user_query>", re.IGNORECASE)
 _SESSION_RE = re.compile(r"<session>([\s\S]*?)</session>", re.IGNORECASE)
 _STRAY_TAG_RE = re.compile(
-    r"</?(?:session|system-reminder|user_query)\b[^>]*>", re.IGNORECASE
+    r"</?(?:session|system-reminder|user_query|image_local_path)\b[^>]*>", re.IGNORECASE
 )
+_IMAGE_LOCAL_PATH_RE = re.compile(
+    r"<image_local_path>[\s\S]*?</image_local_path>", re.IGNORECASE
+)
+_IMAGE_MENTION_RE = re.compile(r"\s*@image#\d+:[\w.\-]+")
 _META_MARKERS = (
     "CRITICAL CONSTRAINTS",
     "You are NOT a code generator",
@@ -44,10 +48,15 @@ def _content_to_text(content: Any) -> str:
             elif isinstance(item, dict):
                 if item.get("type") in ("text", "input_text") and item.get("text"):
                     parts.append(str(item["text"]))
-                elif item.get("type") == "image_url":
-                    parts.append("[图片]")
         return "".join(parts)
     return str(content)
+
+
+def strip_image_references(text: str) -> str:
+    """移除宿主注入的本地图片路径与 @image#N 引用，避免豆包按文件名找图。"""
+    if not text:
+        return ""
+    return _IMAGE_MENTION_RE.sub("", _IMAGE_LOCAL_PATH_RE.sub("", text)).strip()
 
 
 def _extract_session_user(session: str) -> str:
@@ -67,21 +76,57 @@ def _clean_text(text: str, *, allow_session_extract: bool = True) -> str:
     cleaned = _SYSTEM_REMINDER_RE.sub("", text)
     query = _USER_QUERY_RE.search(cleaned)
     if query:
-        extracted = _STRAY_TAG_RE.sub("", query.group(1)).strip()
+        extracted = strip_image_references(_STRAY_TAG_RE.sub("", query.group(1)))
         if extracted:
             return extracted
     session = _SESSION_RE.search(cleaned)
     if session and allow_session_extract:
-        extracted = _extract_session_user(session.group(1))
+        extracted = strip_image_references(_extract_session_user(session.group(1)))
         extracted = _STRAY_TAG_RE.sub("", extracted).strip()
         if extracted:
             return extracted
     # 空 <session>\n</session> 或残留标签一律清除，避免出现在发往豆包的文本里
     cleaned = _SESSION_RE.sub("", cleaned)
-    cleaned = _STRAY_TAG_RE.sub("", cleaned).strip()
+    cleaned = strip_image_references(_STRAY_TAG_RE.sub("", cleaned))
     if any(marker in cleaned for marker in _META_MARKERS):
         return ""
     return cleaned
+
+
+_HISTORY_LINE_RE = re.compile(
+    r"^\s*(用户|User|助手|Assistant|AI)\s*[：:]\s*(.+)$", re.IGNORECASE
+)
+
+
+def _expand_history_blocks(raw: str) -> List[Dict[str, str]]:
+    """从单条消息里还原宿主塞入的多轮历史，避免只取最后一句而丢失上下文。"""
+    queries = _USER_QUERY_RE.findall(raw)
+    if len(queries) > 1:
+        entries = []
+        for q in queries:
+            text = strip_image_references(_STRAY_TAG_RE.sub("", q))
+            if text:
+                entries.append({"role": "user", "text": text[:_MAX_TEXT_CHARS]})
+        if entries:
+            return entries
+    session = _SESSION_RE.search(raw)
+    if session:
+        entries = []
+        for line in session.group(1).splitlines():
+            match = _HISTORY_LINE_RE.match(line)
+            if not match:
+                continue
+            role = (
+                "assistant"
+                if match.group(1) in ("助手", "Assistant", "AI")
+                else "user"
+            )
+            text = strip_image_references(_STRAY_TAG_RE.sub("", match.group(2)))
+            if text:
+                entries.append({"role": role, "text": text[:_MAX_TEXT_CHARS]})
+        if len(entries) >= 2:
+            return entries
+    return []
 
 
 def _dialogue_from_messages(messages: Iterable[Dict[str, Any]]) -> List[Dict[str, str]]:
@@ -95,11 +140,19 @@ def _dialogue_from_messages(messages: Iterable[Dict[str, Any]]) -> List[Dict[str
             continue
         if role in ("system", "developer"):
             # 系统消息仅用于提取 <session> 中的真实用户问题；其余元指令全部丢弃
+            expanded = _expand_history_blocks(raw)
+            if expanded:
+                dialogue.extend(expanded)
+                continue
             session = _SESSION_RE.search(raw)
             extracted = _extract_session_user(session.group(1)) if session else ""
-            extracted = _STRAY_TAG_RE.sub("", extracted).strip()
+            extracted = strip_image_references(_STRAY_TAG_RE.sub("", extracted))
             if extracted:
                 dialogue.append({"role": "user", "text": extracted[:_MAX_TEXT_CHARS]})
+            continue
+        expanded = _expand_history_blocks(raw)
+        if expanded:
+            dialogue.extend(expanded)
             continue
         text = _clean_text(raw)
         if not text:

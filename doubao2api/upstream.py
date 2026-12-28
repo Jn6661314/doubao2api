@@ -17,13 +17,16 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import hashlib
 import json
 import logging
 import random
 import time
 import urllib.parse
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
@@ -204,11 +207,33 @@ class UpstreamClient:
 
     # -- 请求体 -------------------------------------------------------------
     def build_body(
-        self, text: str, spec: ModelSpec, opts: RequestOptions, device_id: str = ""
+        self,
+        text: str,
+        spec: ModelSpec,
+        opts: RequestOptions,
+        device_id: str = "",
+        images: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         now_ms = int(time.time() * 1000)
         local_conv = f"local_{now_ms * 1000}"
         message_id = str(uuid.uuid4())
+        content_blocks: List[Dict[str, Any]] = []
+        for attachment in images or []:
+            content_blocks.append(
+                {
+                    "block_type": 10052,
+                    "content": {
+                        "attachment_block": {"attachments": [attachment]},
+                        "pc_event_block": "",
+                    },
+                    "block_id": str(uuid.uuid4()),
+                    "parent_id": "",
+                    "meta_info": [],
+                    "append_fields": [],
+                    "is_finish": True,
+                    "patch_type": 2,
+                }
+            )
         block = {
             "block_type": 10000,
             "content": {
@@ -242,7 +267,7 @@ class UpstreamClient:
             "messages": [
                 {
                     "local_message_id": message_id,
-                    "content_block": [block],
+                    "content_block": content_blocks + [block],
                     "message_status": 0,
                 }
             ],
@@ -367,6 +392,150 @@ class UpstreamClient:
             "priority": "u=1, i",
         }
 
+    # -- 图片上传 -----------------------------------------------------------
+    def _image_cache_file(self) -> Path:
+        return self.settings.state_file.parent / ".doubao2api-image-cache.json"
+
+    def _load_image_cache(self) -> Dict[str, Dict[str, Any]]:
+        with suppress(OSError, ValueError):
+            data = json.loads(self._image_cache_file().read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        return {}
+
+    def _save_image_cache(self, cache: Dict[str, Dict[str, Any]]) -> None:
+        try:
+            items = list(cache.items())[-200:]
+            path = self._image_cache_file()
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(dict(items), ensure_ascii=False), encoding="utf-8")
+            tmp.replace(path)
+        except OSError as exc:
+            log.warning("写入图片缓存失败: %s", exc)
+
+    async def upload_image_bytes(
+        self,
+        data: bytes,
+        filename: str,
+        fmt: str,
+        session: Optional["UpstreamSession"] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """把图片上传到豆包，返回可直接放进 content_block 的 attachment 字典。"""
+        from .image_upload import detect_image_size, guess_format
+
+        if session is None:
+            creds = self.credentials.get()
+            if not creds.ok:
+                return None
+            session = UpstreamSession(
+                cookie_header=creds.cookie_header,
+                device_id=self.device_id,
+                web_id=self.web_id,
+                label="本机客户端",
+            )
+        if not data or len(data) > 50 * 1024 * 1024:
+            log.warning("图片为空或超过 50MB，跳过上传")
+            return None
+
+        fmt = guess_format(data, fmt)
+        digest = hashlib.sha256(data).hexdigest()[:32]
+        cache = self._load_image_cache()
+        cached = cache.get(digest)
+        if cached and cached.get("uri") and cached.get("cdn_url"):
+            return {
+                "type": 1,
+                "identifier": str(uuid.uuid4()),
+                "image": {
+                    "name": filename,
+                    "uri": cached["uri"],
+                    "image_ori": {
+                        "url": cached["cdn_url"],
+                        "width": cached.get("width", 64),
+                        "height": cached.get("height", 64),
+                        "format": fmt,
+                        "url_formats": {},
+                    },
+                },
+                "parse_state": 0,
+                "review_state": 0,
+            }
+
+        base = self.settings.base_url.rstrip("/")
+        query = self._build_query(session.device_id, session.web_id)
+        headers = self._build_headers(session.cookie_header)
+        headers.pop("content-type", None)
+        headers["referer"] = base + "/chat"
+        csrf = ""
+        for key in ("passport_csrf_token", "passport_csrf_token_default"):
+            marker = key + "="
+            if marker in session.cookie_header:
+                csrf = session.cookie_header.split(marker, 1)[1].split(";", 1)[0].strip()
+                break
+        if csrf:
+            headers["x-tt-passport-csrf-token"] = csrf
+
+        client = self._get_client()
+        resp = await client.post(
+            f"{base}/samantha/pages/upload_image?{query}",
+            headers=headers,
+            files={"data": (filename, data, f"image/{fmt}")},
+            data={"file_type": fmt},
+        )
+        if resp.status_code != 200:
+            log.warning("图片上传失败 HTTP %s: %s", resp.status_code, resp.text[:200])
+            return None
+        payload = resp.json()
+        if payload.get("code") != 0 or not payload.get("data", {}).get("uri"):
+            log.warning("图片上传被拒绝: %s", str(payload)[:300])
+            return None
+        short_uri = payload["data"]["uri"]
+
+        url_resp = await client.post(
+            f"{base}/alice/message/get_file_url?{query}",
+            headers=self._build_headers(session.cookie_header),
+            json={
+                "uris": [short_uri],
+                "type": "image",
+                "format": fmt,
+                "expire_second": 3600,
+            },
+        )
+        if url_resp.status_code != 200:
+            log.warning("获取图片 CDN 地址失败 HTTP %s", url_resp.status_code)
+            return None
+        url_payload = url_resp.json()
+        file_urls = (url_payload.get("data") or {}).get("file_urls") or []
+        if url_payload.get("code") != 0 or not file_urls:
+            log.warning("获取图片 CDN 地址被拒绝: %s", str(url_payload)[:300])
+            return None
+        info = file_urls[0]
+        width, height = detect_image_size(data)
+        cache[digest] = {
+            "uri": info.get("uri") or short_uri,
+            "cdn_url": info.get("main_url") or payload["data"].get("url", ""),
+            "width": width,
+            "height": height,
+        }
+        self._save_image_cache(cache)
+        log.info("图片已上传 %s -> %s", filename, cache[digest]["uri"])
+        return {
+            "type": 1,
+            "identifier": str(uuid.uuid4()),
+            "image": {
+                "name": filename,
+                "uri": cache[digest]["uri"],
+                "image_ori": {
+                    "url": cache[digest]["cdn_url"],
+                    "width": width,
+                    "height": height,
+                    "format": fmt,
+                    "url_formats": {},
+                },
+            },
+            "parse_state": 0,
+            "review_state": 0,
+        }
+
     # -- 积分查询 -----------------------------------------------------------
     async def fetch_credits(self, session: Optional["UpstreamSession"] = None) -> Dict[str, Any]:
         """查询账号积分余额，并带一点上下文（待领取任务 / 是否有过记录）。
@@ -473,6 +642,7 @@ class UpstreamClient:
         *,
         session: Optional["UpstreamSession"] = None,
         attempts: Optional[int] = None,
+        images: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncIterator["StreamEvent"]:
         """执行一次对话，产出规整化事件。
 
@@ -485,7 +655,9 @@ class UpstreamClient:
         for attempt in range(max_attempts):
             async with self._semaphore:
                 try:
-                    async for event in self._stream_once(prompt, spec, opts, session):
+                    async for event in self._stream_once(
+                        prompt, spec, opts, session, images=images
+                    ):
                         yield event
                     return
                 except UpstreamError as exc:
@@ -515,6 +687,7 @@ class UpstreamClient:
         spec: ModelSpec,
         opts: RequestOptions,
         session: Optional["UpstreamSession"] = None,
+        images: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncIterator["StreamEvent"]:
         if session is None:
             creds = self.credentials.get()
@@ -531,7 +704,7 @@ class UpstreamClient:
         elif not session.cookie_header:
             raise UpstreamError("该账号没有可用 cookie", kind="auth")
 
-        body = self.build_body(prompt, spec, opts, session.device_id)
+        body = self.build_body(prompt, spec, opts, session.device_id, images=images)
         query = self._build_query(session.device_id, session.web_id)
         url = f"{self.settings.base_url.rstrip('/')}{COMPLETION_PATH}?{query}"
         payload = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

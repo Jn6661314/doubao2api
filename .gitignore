@@ -7,6 +7,7 @@ venv/
 .doubao2api-accounts.json
 .doubao2api-cookie-cache.json
 .doubao2api-conversations.json
+.doubao2api-image-cache.json
 config.json
 *.log
 
