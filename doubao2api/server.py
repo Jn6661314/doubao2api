@@ -19,6 +19,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import __version__
 from .accounts import STRATEGIES, AccountStore
 from .config import Settings, get_settings
+from .conversation_store import ConversationStore
 from .credentials import (
     CredentialStore,
     build_cookie_header,
@@ -35,6 +36,7 @@ from .models import (
 from .openai_api import (
     build_chunk,
     build_completion,
+    conversation_keys,
     error_body,
     messages_to_prompt,
     model_object,
@@ -76,6 +78,10 @@ class AppState:
         )
         # 多账号池；为空时自动退回本机客户端登录态
         self.accounts = AccountStore(settings.accounts_file, settings.account_strategy)
+        # 历史用户序列 → 豆包 conversation_id，避免每轮新建会话
+        self.conversations = ConversationStore(
+            settings.state_file.parent / ".doubao2api-conversations.json"
+        )
         self.upstream = UpstreamClient(
             settings, self.credentials, self.device_id, self.web_id
         )
@@ -454,10 +460,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if not isinstance(messages, list) or not messages:
             return JSONResponse(error_body("messages is required", "bad_request"), status_code=400)
 
-        prompt = messages_to_prompt(messages)
-        if not prompt.strip():
-            return JSONResponse(error_body("empty prompt", "bad_request"), status_code=400)
-
+        keys = conversation_keys(messages)
         spec = resolve_model(body.get("model"), settings.default_model)
         reasoning_effort = resolve_reasoning_effort(
             body.get("reasoning_effort"), spec.reasoning_effort
@@ -468,6 +471,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             or body.get("conversation_id")
             or ""
         )
+        # 未显式指定会话 ID 时，按历史用户消息序列复用已有的豆包会话
+        if not conversation_id and len(keys) >= 2:
+            conversation_id = state.conversations.lookup(keys[-2]) or ""
+
+        # 复用会话时上游已有上下文，只发当前最后一条用户消息，避免历史重复
+        prompt = messages_to_prompt(messages, reuse_session=bool(conversation_id))
+        if not prompt.strip():
+            return JSONResponse(error_body("empty prompt", "bad_request"), status_code=400)
+
         options = RequestOptions(
             bot_id=settings.bot_id,
             conversation_id=str(conversation_id),
@@ -480,14 +492,20 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if stream:
             return StreamingResponse(
                 _stream_response(
-                    state, prompt, spec, options, include_usage, body.get("model") or spec.name
+                    state,
+                    prompt,
+                    spec,
+                    options,
+                    include_usage,
+                    body.get("model") or spec.name,
+                    history_keys=keys,
                 ),
                 media_type="text/event-stream",
                 headers=SSE_HEADERS,
             )
 
         return await _collect_response(
-            state, prompt, spec, options, body.get("model") or spec.name
+            state, prompt, spec, options, body.get("model") or spec.name, history_keys=keys
         )
 
     # ── 旧版 completions（简单兼容） ─────────────────────────────────────
@@ -724,7 +742,12 @@ async def _collect_text(
 
 
 async def _collect_response(
-    state: AppState, prompt: str, spec: ModelSpec, options: RequestOptions, model_name: str
+    state: AppState,
+    prompt: str,
+    spec: ModelSpec,
+    options: RequestOptions,
+    model_name: str,
+    history_keys: Optional[List[str]] = None,
 ):
     parts = []
     reasoning_parts = []
@@ -748,6 +771,9 @@ async def _collect_response(
     except UpstreamError as exc:
         return JSONResponse(error_body(exc.message, exc.kind, exc.code), status_code=exc.http_status)
 
+    if conversation_id and history_keys:
+        state.conversations.remember(history_keys[-1:], conversation_id)
+
     content = "".join(parts)
     result = build_completion(
         completion_id=new_completion_id(),
@@ -770,9 +796,11 @@ async def _stream_response(
     options: RequestOptions,
     include_usage: bool,
     model_name: str,
+    history_keys: Optional[List[str]] = None,
 ) -> AsyncIterator[bytes]:
     completion_id = new_completion_id()
     created = int(time.time())
+    conversation_id = ""
 
     # 首个 chunk 带 role
     yield _sse(
@@ -810,7 +838,11 @@ async def _stream_response(
                 yield _sse(error_body(event.error.message, event.error.kind, event.error.code))
                 yield b"data: [DONE]\n\n"
                 return
+            elif event.kind == "meta" and event.state is not None:
+                conversation_id = event.state.conversation_id or conversation_id
             elif event.kind in ("body_end", "done"):
+                if event.state is not None:
+                    conversation_id = event.state.conversation_id or conversation_id
                 # 正文已完整（end_type=1）即可收尾，不必等建议/流结束
                 yield _sse(
                     build_chunk(
@@ -840,6 +872,9 @@ async def _stream_response(
         return
     except asyncio.CancelledError:
         raise
+
+    if conversation_id and history_keys:
+        state.conversations.remember(history_keys[-1:], conversation_id)
 
     yield b"data: [DONE]\n\n"
 

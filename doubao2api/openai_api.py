@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 import uuid
@@ -82,16 +83,9 @@ def _clean_text(text: str, *, allow_session_extract: bool = True) -> str:
     return cleaned
 
 
-def messages_to_prompt(messages: Iterable[Dict[str, Any]]) -> str:
-    """把 OpenAI messages 压成一段干净的豆包 prompt。
-
-    豆包 /chat/completion 只接受单条文本；宿主系统提示词与元指令不转发，
-    仅保留真实对话内容，既避免风控拦截也避免污染豆包会话历史。
-    """
+def _dialogue_from_messages(messages: Iterable[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """把 OpenAI messages 转成清洗后的真实对话序列。"""
     items = [m for m in messages if isinstance(m, dict)]
-    if not items:
-        return ""
-
     dialogue: List[Dict[str, str]] = []
     for message in items:
         role = str(message.get("role") or "user")
@@ -102,8 +96,9 @@ def messages_to_prompt(messages: Iterable[Dict[str, Any]]) -> str:
             # 系统消息仅用于提取 <session> 中的真实用户问题；其余元指令全部丢弃
             session = _SESSION_RE.search(raw)
             extracted = _extract_session_user(session.group(1)) if session else ""
+            extracted = _STRAY_TAG_RE.sub("", extracted).strip()
             if extracted:
-                dialogue.append({"role": "user", "text": extracted})
+                dialogue.append({"role": "user", "text": extracted[:_MAX_TEXT_CHARS]})
             continue
         text = _clean_text(raw)
         if not text:
@@ -111,9 +106,29 @@ def messages_to_prompt(messages: Iterable[Dict[str, Any]]) -> str:
         if len(text) > _MAX_TEXT_CHARS:
             text = text[:_MAX_TEXT_CHARS]
         dialogue.append({"role": "assistant" if role == "assistant" else "user", "text": text})
+    return dialogue
 
+
+def messages_to_prompt(
+    messages: Iterable[Dict[str, Any]], *, reuse_session: bool = False
+) -> str:
+    """把 OpenAI messages 压成一段干净的豆包 prompt。
+
+    豆包 /chat/completion 只接受单条文本；宿主系统提示词与元指令不转发，
+    仅保留真实对话内容，既避免风控拦截也避免污染豆包会话历史。
+
+    ``reuse_session=True`` 表示已复用豆包 conversation_id，上游自带历史，
+    此时只发当前最后一条用户消息，避免把历史重复拼进正文。
+    """
+    dialogue = _dialogue_from_messages(messages)
     if not dialogue:
         return ""
+
+    if reuse_session:
+        for entry in reversed(dialogue):
+            if entry["role"] == "user":
+                return entry["text"]
+        return dialogue[-1]["text"]
 
     dialogue = dialogue[-_MAX_HISTORY_TURNS:]
     if len(dialogue) == 1:
@@ -124,6 +139,26 @@ def messages_to_prompt(messages: Iterable[Dict[str, Any]]) -> str:
         label = "助手" if entry["role"] == "assistant" else "用户"
         lines.append(f"{label}：{entry['text']}")
     return "\n".join(lines)
+
+
+def conversation_keys(messages: Iterable[Dict[str, Any]]) -> List[str]:
+    """返回按用户消息序列累积的哈希键：[key(u1), key(u1,u2), ...]。
+
+    用于把一轮对话映射到同一个豆包 conversation_id：
+    本轮请求的历史用户序列 key(u1..u(n-1)) 即上一轮保存的 key(u1..u(n-1))。
+    """
+    users = [
+        entry["text"]
+        for entry in _dialogue_from_messages(messages)
+        if entry["role"] == "user"
+    ]
+    keys: List[str] = []
+    acc: List[str] = []
+    for text in users:
+        acc.append(text)
+        digest = hashlib.sha256("\x00".join(acc).encode("utf-8")).hexdigest()[:32]
+        keys.append(digest)
+    return keys
 
 
 # ── 响应侧 ──────────────────────────────────────────────────────────────────
