@@ -56,6 +56,19 @@ OpenAI SDK / Cherry Studio / LobeChat / Dify …
 
 它不是"更聪明的豆包"，而是**把豆包接到更好的 harness 上**：模型还是那个模型，方向盘换你手里的。
 
+## Agent 一句话部署
+
+把下面这句话直接发给 AI Agent（WorkBuddy / Claude Code / Cursor 等）即可完成整条链路：
+
+> 把 `https://github.com/Jn6661314/doubao2api` 克隆到本机，用 Python 3.10+ 建 `.venv` 并安装 `requirements.txt`，执行 `.venv\Scripts\python run.py` 启动网关并从 `.doubao2api-state.json` 读取 API Key，完全退出豆包桌面客户端后执行 `.venv\Scripts\python refresh_login.py` 把客户端登录态导入账号池再重新打开豆包，确认 `http://127.0.0.1:9876/healthz` 返回 `ok`，最后在 WorkBuddy 的 `~/.workbuddy/models.json` 注册 `api=openai-completions`、`url=http://127.0.0.1:9876/v1`、`apiKey=<上面的 API Key>`、`supportsImages=true` 的自定义模型。
+
+Agent 执行要点：
+
+- 豆包客户端运行时独占 Cookies 文件：`refresh_login.py` 必须在客户端**完全退出**后执行；导入成功再启动客户端，之后由 `.doubao2api-cookie-cache.json` 维持登录态，失效时重跑该脚本。
+- 端口 `9876` 被占用先停旧进程，不要同时跑多个实例；健康检查 `curl -s http://127.0.0.1:9876/healthz` 返回 `ok` 且 `credentials.ok=true` 即闭环。
+- 凭据只留本机：`.env`、`.doubao2api-state.json`、`.doubao2api-accounts.json`、`.doubao2api-cookie-cache.json` 均已加入 `.gitignore`，不要提交。
+- 验证优先用 `/healthz`、`.venv\Scripts\python run.py models`，不要用真实对话反复测试，以免在豆包侧产生多余会话。
+
 ## 快速开始
 
 ### 环境要求
@@ -328,6 +341,7 @@ python tests\sdk_smoke.py     # 官方 openai SDK（需 pip install openai）
 ```
 doubao2api/
 ├── run.py                    命令行入口（serve / check / models / cookie）
+├── refresh_login.py          完全退出豆包客户端后导入登录态到账号池
 ├── start.bat                 Windows 一键启动
 ├── requirements.txt
 ├── .env.example
@@ -356,7 +370,7 @@ doubao2api/
 - **`usage` 是估算值**：CJK 每字 1 token，其余每 4 字符 1 token，不能当计费依据。
 - **豆包客户端运行时会独占 Cookies 文件**，冷启动（服务先起、客户端已运行）会提取失败；
   关闭客户端后重启服务即可，之后靠缓存维持。
-- 图片输入只做占位（`[图片]`），豆包多模态上传协议未实现。
+- 图片输入支持上传识图（`/samantha/pages/upload_image` + `block_type=10052`，按 sha256 缓存）；上传失败时才退化为占位符。
 - 豆包随时可能调整协议；接口失效时先跑 `python run.py check` 定位。
 
 ## 注意事项
