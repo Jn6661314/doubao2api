@@ -30,8 +30,9 @@ _META_MARKERS = (
     "Generate a concise, sentence-case title",
 )
 _TITLE_MARKERS = ("Generate a concise, sentence-case title", '"isNewTopic"')
-_MAX_HISTORY_TURNS = 8
-_MAX_TEXT_CHARS = 3000
+_MAX_HISTORY_TURNS = 16
+_MAX_TEXT_CHARS = 4000
+_MAX_PROMPT_CHARS = 24000
 
 
 def _content_to_text(content: Any) -> str:
@@ -99,7 +100,7 @@ _HISTORY_LINE_RE = re.compile(
 
 
 def _expand_history_blocks(raw: str) -> List[Dict[str, str]]:
-    """从单条消息里还原宿主塞入的多轮历史，避免只取最后一句而丢失上下文。"""
+    """从单条消息里还原宿主塞入的多轮历史，并保留本轮 <user_query>。"""
     queries = _USER_QUERY_RE.findall(raw)
     if len(queries) > 1:
         entries = []
@@ -108,10 +109,11 @@ def _expand_history_blocks(raw: str) -> List[Dict[str, str]]:
             if text:
                 entries.append({"role": "user", "text": text[:_MAX_TEXT_CHARS]})
         if entries:
+            entries[-1]["current"] = True
             return entries
+    entries: List[Dict[str, str]] = []
     session = _SESSION_RE.search(raw)
     if session:
-        entries = []
         for line in session.group(1).splitlines():
             match = _HISTORY_LINE_RE.match(line)
             if not match:
@@ -124,9 +126,40 @@ def _expand_history_blocks(raw: str) -> List[Dict[str, str]]:
             text = strip_image_references(_STRAY_TAG_RE.sub("", match.group(2)))
             if text:
                 entries.append({"role": role, "text": text[:_MAX_TEXT_CHARS]})
-        if len(entries) >= 2:
-            return entries
-    return []
+    # <session> 历史与本轮 <user_query> 常同时出现在同一条消息里：
+    # 必须在历史之后追加当前提问，否则豆包只看到旧上下文、收不到本轮问题。
+    if queries:
+        text = strip_image_references(_STRAY_TAG_RE.sub("", queries[-1]))
+        text = text[:_MAX_TEXT_CHARS]
+        if text and not (
+            entries and entries[-1]["role"] == "user" and entries[-1]["text"] == text
+        ):
+            entries.append({"role": "user", "text": text, "current": True})
+    return entries
+
+
+def _append_expanded(
+    dialogue: List[Dict[str, str]], expanded: List[Dict[str, str]]
+) -> None:
+    """去掉与已有对话重复的 <session> 历史，避免每轮重复累加同一段上下文。"""
+    for overlap in range(min(len(dialogue), len(expanded)), 0, -1):
+        if dialogue[-overlap:] == [
+            {"role": e["role"], "text": e["text"]} for e in expanded[:overlap]
+        ]:
+            expanded = expanded[overlap:]
+            break
+    seen = {(e["role"], e["text"]) for e in dialogue}
+    for idx, entry in enumerate(expanded):
+        is_current = bool(entry.get("current"))
+        clean = {"role": entry["role"], "text": entry["text"]}
+        key = (clean["role"], clean["text"])
+        if is_current:
+            if dialogue and (dialogue[-1]["role"], dialogue[-1]["text"]) == key:
+                continue
+        elif key in seen:
+            continue
+        dialogue.append(clean)
+        seen.add(key)
 
 
 def _dialogue_from_messages(messages: Iterable[Dict[str, Any]]) -> List[Dict[str, str]]:
@@ -142,7 +175,7 @@ def _dialogue_from_messages(messages: Iterable[Dict[str, Any]]) -> List[Dict[str
             # 系统消息仅用于提取 <session> 中的真实用户问题；其余元指令全部丢弃
             expanded = _expand_history_blocks(raw)
             if expanded:
-                dialogue.extend(expanded)
+                _append_expanded(dialogue, expanded)
                 continue
             session = _SESSION_RE.search(raw)
             extracted = _extract_session_user(session.group(1)) if session else ""
@@ -152,7 +185,7 @@ def _dialogue_from_messages(messages: Iterable[Dict[str, Any]]) -> List[Dict[str
             continue
         expanded = _expand_history_blocks(raw)
         if expanded:
-            dialogue.extend(expanded)
+            _append_expanded(dialogue, expanded)
             continue
         text = _clean_text(raw)
         if not text:
@@ -189,9 +222,16 @@ def messages_to_prompt(
         return dialogue[0]["text"]
 
     lines: List[str] = []
-    for entry in dialogue:
+    total = 0
+    for entry in reversed(dialogue):
         label = "助手" if entry["role"] == "assistant" else "用户"
-        lines.append(f"{label}：{entry['text']}")
+        line = f"{label}：{entry['text']}"
+        # 优先保留最近的历史与当前提问，避免超长历史把本轮问题挤掉
+        if lines and total + len(line) > _MAX_PROMPT_CHARS:
+            break
+        lines.append(line)
+        total += len(line)
+    lines.reverse()
     return "\n".join(lines)
 
 

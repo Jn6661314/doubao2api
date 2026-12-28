@@ -557,6 +557,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         images = await _prepare_images(state, messages)
         if not prompt.strip():
             return JSONResponse(error_body("empty prompt", "bad_request"), status_code=400)
+        log.info(
+            "请求形态 msgs=%d roles=%s keys=%d reuse=%s prompt_len=%d preview=%s",
+            len(messages),
+            ",".join(str(m.get("role") or "?") for m in messages[:8]),
+            len(keys),
+            bool(conversation_id),
+            len(prompt),
+            prompt[:120].replace("\n", " | "),
+        )
 
         options = RequestOptions(
             bot_id=settings.bot_id,
@@ -851,6 +860,22 @@ async def _events_with_failover(
 _EVENT_END = object()
 
 
+def _watch_disconnect(request: Request) -> asyncio.Task:
+    """持续轮询直到客户端真正断开。
+
+    Starlette 1.11.2 的 is_disconnected() 用 anyio.CancelScope 立即取消接收，
+    只做一次非阻塞探测，因此必须循环调用；返回 True 才代表收到 http.disconnect。
+    """
+
+    async def _poll() -> bool:
+        while True:
+            if await request.is_disconnected():
+                return True
+            await asyncio.sleep(0.15)
+
+    return asyncio.create_task(_poll())
+
+
 async def _interruptable_events(
     state: AppState,
     prompt: str,
@@ -870,9 +895,9 @@ async def _interruptable_events(
     token, interrupt = state.claim_stream(anchor)
     events = _events_with_failover(state, prompt, spec, options, images=images)
     interrupt_task = asyncio.create_task(interrupt.wait())
-    disc_task = (
-        asyncio.create_task(request.is_disconnected()) if request is not None else None
-    )
+    # Starlette>=1.11 的 request.is_disconnected() 是一次性非阻塞轮询（立即返回 False），
+    # 不能直接 await 后把「任务完成」当成断连；必须循环轮询直到真正返回 True。
+    disc_task = _watch_disconnect(request) if request is not None else None
     event_task: Optional[asyncio.Task] = None
     try:
         while True:
@@ -882,10 +907,13 @@ async def _interruptable_events(
             if disc_task is not None:
                 waiters.append(disc_task)
             done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-            if interrupt_task in done or (disc_task is not None and disc_task in done):
+            if interrupt_task in done or (disc_task is not None and disc_task in done and disc_task.result()):
                 reason = "preempted" if interrupt_task in done else "disconnected"
                 log.info("插话中断上游 anchor=%s reason=%s", anchor[:8] or "-", reason)
                 return
+            if disc_task is not None and disc_task.done():
+                # 一次性轮询返回 False，重建监听任务继续等待真正的断连
+                disc_task = _watch_disconnect(request)
             event = event_task.result()
             event_task = None
             if event is _EVENT_END:
