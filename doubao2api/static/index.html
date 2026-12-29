@@ -1599,6 +1599,7 @@ label.field { display: flex; flex-direction: column; gap: 6px; font-size: var(--
     const targets = (data.accounts || []).filter(
       (a) =>
         a.usable &&
+        !a.credits_manual &&
         !creditsTried.has(a.id) &&
         (!a.credits_updated_at || now - a.credits_updated_at > CREDITS_STALE)
     );
@@ -1626,7 +1627,7 @@ label.field { display: flex; flex-direction: column; gap: 6px; font-size: var(--
     for (const a of accounts) {
       creditsTried.add(a.id);
       try {
-        const result = await apiSend("/api/accounts/" + encodeURIComponent(a.id) + "/refresh", "POST", {});
+        const result = await apiSend("/api/accounts/" + encodeURIComponent(a.id) + "/refresh", "POST", { force: true });
         if (result.ok) ok += 1;
       } catch {
         /* 忽略单个失败 */
@@ -1674,11 +1675,11 @@ label.field { display: flex; flex-direction: column; gap: 6px; font-size: var(--
         patchAccount(a.id, { credits: raw === "" ? null : Number(raw) });
       });
       credTd.appendChild(credInput);
-      if (a.credits_note) {
+      if (a.credits_note || a.credits_manual) {
         const note = document.createElement("div");
         note.className = "aux";
         note.style.cssText = "font-size:10px;line-height:1.4;margin-top:2px;text-align:right";
-        note.textContent = a.credits_note;
+        note.textContent = (a.credits_manual ? "手填 · " : "") + (a.credits_note || "");
         credTd.appendChild(note);
       }
       tr.appendChild(credTd);
@@ -1736,7 +1737,7 @@ label.field { display: flex; flex-direction: column; gap: 6px; font-size: var(--
 
   async function refreshAccount(id) {
     try {
-      const result = await apiSend("/api/accounts/" + encodeURIComponent(id) + "/refresh", "POST", {});
+      const result = await apiSend("/api/accounts/" + encodeURIComponent(id) + "/refresh", "POST", { force: true });
       toast(result.ok ? "积分：" + result.credits + (result.message && result.message !== "ok" ? "（" + result.message + "）" : "") : (result.message || "积分查询失败"));
       await loadAccounts();
     } catch (err) {

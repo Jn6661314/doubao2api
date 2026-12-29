@@ -45,6 +45,7 @@ class Account:
     credits: Optional[int] = None
     credits_updated_at: float = 0.0
     credits_note: str = ""
+    credits_manual: bool = False
     last_used_at: float = 0.0
     requests: int = 0
     failures: int = 0
@@ -73,6 +74,7 @@ class Account:
             "credits": self.credits,
             "credits_updated_at": self.credits_updated_at,
             "credits_note": self.credits_note,
+            "credits_manual": self.credits_manual,
             "status": self.status,
             "note": self.note,
             "device_id": self.device_id,
@@ -163,6 +165,7 @@ class AccountStore:
         device_id: str = "",
         web_id: str = "",
         note: str = "",
+        credits_manual: bool = False,
     ) -> Account:
         with self._lock:
             now = time.time()
@@ -174,6 +177,7 @@ class AccountStore:
                 web_id=(web_id or "").strip(),
                 credits=credits,
                 credits_updated_at=now if credits is not None else 0.0,
+                credits_manual=bool(credits_manual),
                 note=(note or "").strip()[:200],
                 created_at=now,
             )
@@ -190,6 +194,9 @@ class AccountStore:
                 value = changes["credits"]
                 acc.credits = None if value is None else int(value)
                 acc.credits_updated_at = time.time() if value is not None else 0.0
+                acc.credits_manual = bool(changes.get("credits_manual", False))
+            elif "credits_manual" in changes:
+                acc.credits_manual = bool(changes["credits_manual"])
             for key in ("name", "cookie", "device_id", "web_id", "note"):
                 if key not in changes:
                     continue
@@ -260,13 +267,14 @@ class AccountStore:
                 acc.status = "exhausted"
                 acc.credits = 0
                 acc.credits_updated_at = time.time()
+                acc.credits_manual = False
             self._save()
 
     def set_credits(
-        self, account_id: str, credits: Optional[int], note: str = ""
+        self, account_id: str, credits: Optional[int], note: str = "", manual: bool = False
     ) -> Optional[Account]:
         with self._lock:
-            acc = self.update(account_id, credits=credits)
+            acc = self.update(account_id, credits=credits, credits_manual=manual)
             if acc is not None:
                 acc.credits_note = (note or "")[:120]
                 if credits is not None and credits > 0 and acc.status == "exhausted":
@@ -319,6 +327,7 @@ def _from_dict(raw: Dict[str, Any]) -> Account:
         credits=credits,
         credits_updated_at=_number("credits_updated_at"),
         credits_note=_text("credits_note"),
+        credits_manual=bool(raw.get("credits_manual", False)),
         last_used_at=_number("last_used_at"),
         requests=int(_number("requests")),
         failures=int(_number("failures")),

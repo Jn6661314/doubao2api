@@ -591,15 +591,23 @@ class UpstreamClient:
                     kind="upstream",
                     code=code,
                 )
-        value = _dig(payload, self.settings.credits_path)
-        if value is None:
+        # 支持多候选 JSON 路径（逗号分隔），优先取非零值，避免某个恒为 0 的字段
+        # 遮蔽真实余额；路径全部缺失才报上游错误。
+        candidates = [p.strip() for p in (self.settings.credits_path or "").split(",") if p.strip()]
+        parsed: List[int] = []
+        for path in candidates:
+            value = _dig(payload, path)
+            if value is None:
+                continue
+            try:
+                parsed.append(int(float(value)))
+            except (TypeError, ValueError):
+                continue
+        if not parsed:
             raise UpstreamError(
                 f"积分响应里没有 {self.settings.credits_path}", kind="upstream"
             )
-        try:
-            credits = int(float(value))
-        except (TypeError, ValueError):
-            raise UpstreamError(f"积分不是数字: {value!r}", kind="upstream")
+        credits = next((v for v in parsed if v != 0), parsed[0])
 
         data = payload.get("data") if isinstance(payload, dict) else None
         tasks = (data or {}).get("optional_tasks") or []

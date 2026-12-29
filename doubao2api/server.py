@@ -308,6 +308,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             name=str(body.get("name") or ""),
             cookie=cookie,
             credits=_credits_of(body),
+            credits_manual=bool(body.get("credits_manual", "credits" in body)),
             device_id=str(body.get("device_id") or ""),
             web_id=str(body.get("web_id") or ""),
             note=str(body.get("note") or ""),
@@ -368,6 +369,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 )
         if "credits" in body:
             changes["credits"] = _credits_of(body)
+            changes["credits_manual"] = bool(body.get("credits_manual", True))
+        elif "credits_manual" in body:
+            changes["credits_manual"] = bool(body["credits_manual"])
         account = state.accounts.update(account_id, **changes)
         if account is None:
             raise HTTPException(status_code=404, detail="账号不存在")
@@ -380,6 +384,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         account = state.accounts.get(account_id)
         if account is None:
             raise HTTPException(status_code=404, detail="账号不存在")
+        body = await _json_object(request)
+        force = bool(body.get("force", False))
+        if account.credits_manual and not force:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "skipped": True,
+                    "credits": account.credits,
+                    "message": "手填积分受保护，未自动覆盖（点「刷新积分」可强制更新）",
+                    "account": account.summary(),
+                }
+            )
         header, missing = account.header()
         if missing:
             return JSONResponse(
@@ -418,6 +434,27 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if result["has_history"] is False:
             notes.append("从无积分记录")
         note = " · ".join(notes)
+
+        # 上游偶发返回 total_credit_num=0（无积分历史 / 待领取任务未结算），
+        # 此时不能把已确认的非零余额清零，否则会误导积分路由和面板显示。
+        if result["credits"] == 0 and (account.credits or 0) > 0:
+            diag = "上游返回 0（" + (note or "无积分记录") + "），已保留原余额" + str(account.credits)
+            updated = state.accounts.set_credits(account_id, account.credits, diag) or account
+            log.warning("积分探测返回 0，保留原值: account=%s old=%s pending=%s",
+                        account_id, account.credits, result["pending_tasks"])
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "zero_guard": True,
+                    "credits": account.credits,
+                    "upstream_credits": 0,
+                    "pending_tasks": result["pending_tasks"],
+                    "has_history": result["has_history"],
+                    "message": diag,
+                    "account": updated.summary(),
+                }
+            )
+
         updated = state.accounts.set_credits(account_id, result["credits"], note) or account
         return JSONResponse(
             {
